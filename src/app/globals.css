@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg: #ffffff; --panel: #f4f6f7; --raised: #ffffff; --hover: #e8ecee; --line: #d9dfe2;
+  --ink: #17211f; --soft: #56635f; --faint: #6f7c78;
+  --accent: #0b6e5f; --accent-ink: #ffffff; --accent-soft: #dcefeb;
+  --danger: #b42318;
+  --old: #fff3bf; --new: #d3f5dc; --gone: #ffd9d6; --new-strong: #9be3b0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121716; --panel: #181f1d; --raised: #1e2624; --hover: #27312e; --line: #2e3936;
+    --ink: #e6ecea; --soft: #a3b0ac; --faint: #84918d;
+    --accent: #4fc3ae; --accent-ink: #06201b; --accent-soft: #1b3a34;
+    --danger: #ff8a80;
+    --old: #4a3f12; --new: #15402a; --gone: #55211f; --new-strong: #22653f;
+  }
+}
+@theme inline {
+  --color-bg: var(--bg); --color-panel: var(--panel); --color-raised: var(--raised); --color-hover: var(--hover); --color-line: var(--line);
+  --color-ink: var(--ink); --color-soft: var(--soft); --color-faint: var(--faint);
+  --color-accent: var(--accent); --color-accent-ink: var(--accent-ink); --color-accent-soft: var(--accent-soft); --color-danger: var(--danger);
+  --color-old: var(--old); --color-new: var(--new); --color-gone: var(--gone); --color-new-strong: var(--new-strong);
+}
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--ink); font-size: 13px; line-height: 1.45; }
+button:not(:disabled), select, label:has(input[type="checkbox"]) { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+input[type="checkbox"] { accent-color: var(--accent); }
+dialog::backdrop { background: rgb(0 0 0 / 0.4); }
+.cm-editor { height: 100%; background: var(--bg); }
+.cm-editor.cm-focused { outline: none; }
+.cm-scroller { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
