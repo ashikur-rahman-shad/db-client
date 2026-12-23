@@ -110,6 +110,21 @@ describe.runIf(process.env.LIVE_DB).each(["postgres", "mysql"] as const)("%s", (
     await expect(d.runQuery("live", "DELETE FROM t", { readOnly: true, maxRows: 10 })).rejects.toThrow(/read.only/i);
     expect((await d.runQuery("live", "UPDATE t SET size='S' WHERE id IN (5,6)", { readOnly: false, maxRows: 10 })).affected).toBe(2);
   });
+  it("truncates, drops columns, and drops related tables together", async () => {
+    await q("CREATE TABLE live.a_parent (id int PRIMARY KEY, x int, y int)");
+    await q("CREATE TABLE live.b_child (id int PRIMARY KEY, p int, CONSTRAINT b_fk FOREIGN KEY (p) REFERENCES live.a_parent(id))");
+    await q("CREATE VIEW live.z_view AS SELECT a FROM live.nokey");
+    await q("INSERT INTO live.b_child VALUES (1, NULL)");
+    const act = (...a: [Parameters<DbDriver["tableAction"]>[1], string[], string[]?]) => d.tableAction("live", a[0], a[1], a[2] ?? []).catch((e) => [{ table: "*", error: (e as Error).message }]);
+    expect(await act("truncate", ["b_child"])).toEqual([{ table: "b_child", error: null }]);
+    expect((await q("SELECT count(*) FROM live.b_child")).rows).toEqual([["0"]]);
+    expect((await act("truncate", ["z_view"]))[0].error).toMatch(/not views/);
+    expect((await act("drop", ["a_parent"]))[0].error).toBeTruthy(); // still referenced, and we never cascade
+    expect(await act("dropColumns", ["a_parent"], ["x", "y"])).toEqual([{ table: "a_parent", error: null }]);
+    expect((await d.describeTable("live", "a_parent")).columns.map((c) => c.name)).toEqual(["id"]);
+    expect((await act("drop", ["a_parent", "b_child", "z_view"])).every((r) => r.error === null)).toBe(true);
+    expect((await d.listTables("live")).some((t) => /a_parent|b_child|z_view/.test(t.name))).toBe(false);
+  });
   it("hides schemas without access", async () => {
     if (type !== "postgres") return;
     const l = createDriver({ ...PARAMS.postgres, username: "limited" });

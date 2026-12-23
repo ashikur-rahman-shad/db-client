@@ -37,6 +37,7 @@ host, user or password. Admins get no automatic access to other people's connect
 - [x] 5. Workspace: sidebar tree, nested tabs, table list
 - [x] 6. Table view: paging, filters, staged edits, commit; schema view; query tab
 - [x] 7. Tests: unit, live Postgres and MySQL, browser walkthrough
+- [x] 8. Right-click menus, multi-select, typed confirmations
 
 ## Status
 

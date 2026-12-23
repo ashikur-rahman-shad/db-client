@@ -1,5 +1,5 @@
 import type {
-  Cell, Column, ConnectionParams, Edit, Filter, FilterOp, RowsPage, RowsRequest, SchemaInfo, TableInfo, TableSchema,
+  Cell, Column, ConnectionParams, Edit, Filter, FilterOp, RowsPage, RowsRequest, SchemaInfo, TableAction, TableActionResult, TableInfo, TableSchema,
 } from "@/lib/types";
 
 export interface RawResult { columns: string[]; rows: Cell[][]; affected: number | null }
@@ -14,6 +14,8 @@ export interface DbDriver {
   /** Null when counting takes too long. */
   countRows(schema: string, table: string, meta: TableSchema, filters: Filter[]): Promise<number | null>;
   applyEdits(schema: string, table: string, meta: TableSchema, edits: Edit[]): Promise<void>;
+  /** Drops, empties or alters tables. Never cascades. Reports success per table. */
+  tableAction(schema: string, action: TableAction, tables: string[], columns: string[]): Promise<TableActionResult[]>;
   runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult>;
   close(): Promise<void>;
 }
@@ -29,4 +31,4 @@ export const COUNT_TIMEOUT = 8_000;
 /** Tables estimated below this are counted exactly in the table list. */
 export const EXACT_COUNT_LIMIT = 50_000;
 
-export type { Cell, Column, ConnectionParams, Edit, Filter, FilterOp, RowsPage, RowsRequest, SchemaInfo, TableInfo, TableSchema };
+export type { Cell, Column, ConnectionParams, Edit, Filter, FilterOp, RowsPage, RowsRequest, SchemaInfo, TableAction, TableActionResult, TableInfo, TableSchema };

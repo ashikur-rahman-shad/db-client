@@ -33,3 +33,9 @@ describe("permissions", () => {
     ["select 1; delete from t", "r,w"],
   ])("%s -> %s", (sql, want, t) => expect(needs(sql, t)).toBe(want));
 });
+
+describe("typed confirmation", () => {
+  const risky = (sql: string) => parseSql(sql, "postgres").map((s) => !!s.danger);
+  it.each(["drop table t", "truncate t", "alter table t drop column a", "delete from t", "update t set a = 1", "with x as (delete from t returning 1) select 1", "delete from t -- where id = 1"])("asks: %s", (q) => expect(risky(q)).toEqual([true]));
+  it.each(["select 1", "delete from t where id = 1", "update t set a = 1 where b", "insert into t values (1)", "select 'drop table t'", "select * from t for update", "alter table t add a int"])("does not ask: %s", (q) => expect(risky(q)).toEqual([false]));
+});

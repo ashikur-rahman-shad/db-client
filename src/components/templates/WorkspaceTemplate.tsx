@@ -1,6 +1,7 @@
 "use client";
 import { useState } from "react";
 import { ResizeHandle } from "../atoms/ResizeHandle";
+import { OverlayHost } from "../molecules/OverlayHost";
 
 /** Header, connections on the left, tabs in the middle, tables on the right. */
 export function WorkspaceTemplate({ header, left, right, children }: { header: React.ReactNode; left: React.ReactNode; right: React.ReactNode; children: React.ReactNode }) {
@@ -20,6 +21,7 @@ export function WorkspaceTemplate({ header, left, right, children }: { header: R
           </>
         )}
       </div>
+      <OverlayHost />
     </div>
   );
 }

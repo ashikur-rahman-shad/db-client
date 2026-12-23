@@ -1,4 +1,4 @@
-import type { Category, Cell, Column, Edit, Filter, Values } from "@/lib/types";
+import type { Category, Cell, Column, Edit, Filter, TableAction, TableActionResult, TableSchema, Values } from "@/lib/types";
 import { DriverError } from "./types";
 
 /** Collects SQL text and bind values; `mark` renders the nth placeholder. */
@@ -180,4 +180,36 @@ export function categorize(type: string): Category {
   if (/blob|^bytea|binary|^raw|^long raw|^bfile/.test(t)) return "binary";
   if (/char|text|clob|^string|^uuid|^enum|^set\b|^name|^citext|^long$|^rowid/.test(t)) return "text";
   return "other";
+}
+
+/**
+ * Runs an action table by table. Failed tables are retried while others succeed,
+ * so a parent can go once its child tables are gone.
+ */
+export async function actOnTables(
+  schema: string, action: TableAction, tables: string[], columns: string[], quote: (n: string) => string,
+  describe: (t: string) => Promise<TableSchema>, exec: (sql: string) => Promise<unknown>,
+): Promise<TableActionResult[]> {
+  const errors = new Map<string, string | null>();
+  let todo = tables;
+  while (todo.length) {
+    const failed: string[] = [];
+    for (const t of todo) {
+      const name = `${quote(schema)}.${quote(t)}`;
+      try {
+        const { kind, columns: known } = await describe(t);
+        if (action === "drop") await exec(`DROP ${kind === "view" ? "VIEW" : "TABLE"} ${name}`);
+        else if (kind === "view") throw new DriverError("This only works on tables, not views.");
+        else if (action === "truncate") await exec(`TRUNCATE TABLE ${name}`);
+        else for (const c of columns) await exec(`ALTER TABLE ${name} DROP COLUMN ${quote(column(known, c).name)}`);
+        errors.set(t, null);
+      } catch (e) {
+        errors.set(t, (e as Error).message);
+        failed.push(t);
+      }
+    }
+    if (action !== "drop" || failed.length === todo.length) break;
+    todo = failed;
+  }
+  return tables.map((table) => ({ table, error: errors.get(table) ?? null }));
 }

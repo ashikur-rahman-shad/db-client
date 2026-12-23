@@ -1,6 +1,6 @@
 import type { DbType } from "@/lib/types";
 
-export interface Statement { sql: string; needs: { write: boolean; update: boolean }; ddl: boolean }
+export interface Statement { sql: string; needs: { write: boolean; update: boolean }; ddl: boolean; danger: string | null }
 
 const isMy = (t: DbType) => t === "mysql" || t === "mariadb" || t === "doris";
 const Q_CLOSE: Record<string, string> = { "[": "]", "(": ")", "{": "}", "<": ">" };
@@ -17,7 +17,7 @@ export function parseSql(text: string, type: DbType): Statement[] {
     /^\s*(DECLARE|BEGIN|CREATE\s+(OR\s+REPLACE\s+)?((NON)?EDITIONABLE\s+)?(PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE)\b)/i.test(bare);
   const push = (end: number) => {
     const sql = text.slice(start, end).trim();
-    if (bare.trim()) out.push({ sql, ...classify(bare, type) });
+    if (bare.trim()) out.push({ sql, ...classify(bare, type), danger: danger(bare) });
     bare = "";
   };
   const skipTo = (end: string, from: number) => {
@@ -79,7 +79,21 @@ export function parseSql(text: string, type: DbType): Statement[] {
   return out;
 }
 
-function classify(bare: string, type: DbType): Omit<Statement, "sql"> {
+/** Why a statement needs a typed confirmation, or null. A safety net for people, not a security check. */
+function danger(bare: string): string | null {
+  const s = bare.toUpperCase().replace(/\bFOR\s+(NO\s+KEY\s+)?UPDATE\b/g, " ");
+  const first = /[A-Z_]+/.exec(s)?.[0] ?? "";
+  if (first === "DROP") return `Drops a ${/\bDROP\s+(\w+)/.exec(s)?.[1].toLowerCase() ?? "object"}`;
+  if (first === "TRUNCATE") return "Deletes all rows";
+  if (first === "ALTER" && /\bDROP\b/.test(s)) return "Drops part of an object";
+  if (["DELETE", "UPDATE", "WITH"].includes(first) && !/\bWHERE\b/.test(s)) {
+    if (/\bDELETE\b/.test(s)) return "Deletes rows without a WHERE condition";
+    if (/\bUPDATE\b/.test(s)) return "Changes rows without a WHERE condition";
+  }
+  return null;
+}
+
+function classify(bare: string, type: DbType): Omit<Statement, "sql" | "danger"> {
   const s = bare.toUpperCase();
   const first = /[A-Z_]+/.exec(s)?.[0] ?? "";
   const all = { write: true, update: true };

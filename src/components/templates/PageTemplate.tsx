@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { User } from "@/lib/types";
+import { OverlayHost } from "../molecules/OverlayHost";
 import { AppHeader } from "../organisms/AppHeader";
 
 export function PageTemplate({ user, title, wide, children }: { user: User; title: string; wide?: boolean; children: React.ReactNode }) {
@@ -11,6 +12,7 @@ export function PageTemplate({ user, title, wide, children }: { user: User; titl
         <h1 className="mb-5 mt-1 text-lg font-semibold">{title}</h1>
         {children}
       </main>
+      <OverlayHost />
     </div>
   );
 }

@@ -31,6 +31,8 @@ test/start-dbs.sh /tmp/dbs                 # throwaway Postgres and MySQL
 LIVE_DB=1 npm test                         # plus live driver tests
 SUPERADMIN_EMAIL= SUPERADMIN_PASSWORD= APP_DB=/tmp/e2e.db npx next start -p 3100  # then, in another terminal:
 node test/e2e.mjs                          # browser walkthrough, uses installed Chrome
+# right-click and multi-select walkthrough: same, with another empty APP_DB and -p 3102
+node test/e2e-menus.mjs
 test/start-dbs.sh /tmp/dbs stop
 ```
 

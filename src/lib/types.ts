@@ -111,6 +111,9 @@ export type Edit =
   | { type: "delete"; original: Values }
   | { type: "insert"; values: Values };
 
+export type TableAction = "truncate" | "drop" | "dropColumns";
+export interface TableActionResult { table: string; error: string | null }
+
 export interface QueryResult {
   sql: string;
   columns: string[];

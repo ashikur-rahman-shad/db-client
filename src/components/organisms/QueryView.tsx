@@ -4,8 +4,9 @@ import { CircleAlert, Play } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
-import { api, fetcher, message, paths } from "@/lib/api";
+import { ApiError, api, fetcher, message, paths } from "@/lib/api";
 import type { Access, Cached, DbType, QueryResult, TableInfo } from "@/lib/types";
+import { askConfirm } from "@/stores/overlay";
 import { useWorkspace } from "@/stores/workspace";
 import { Button } from "../atoms/Button";
 import { Notice } from "../atoms/Notice";
@@ -25,16 +26,25 @@ export function QueryView({ tabId, connectionId, schema, type, access, sql }: { 
   const run = useRef<(() => void) | null>(null);
   const running = useRef(false);
 
-  async function execute(text: string) {
+  async function execute(text: string, confirmed = false) {
     if (running.current) return;
     running.current = true;
     setBusy(true); setError("");
     try {
-      const r = await api<{ results: QueryResult[]; metadataChanged: boolean }>(`/api/connections/${connectionId}/query`, "POST", { schema, sql: text });
+      const r = await api<{ results: QueryResult[]; metadataChanged: boolean }>(`/api/connections/${connectionId}/query`, "POST", { schema, sql: text, confirmed });
       setResults(r.results);
       setShown(r.results.length - 1);
       if (r.metadataChanged) void mutate((k) => typeof k === "string" && k.startsWith(`/api/connections/${connectionId}/tables`));
-    } catch (e) { setResults([]); setError(message(e)); }
+    } catch (e) {
+      const dangers = e instanceof ApiError && (e.extra.dangers as { reason: string; sql: string }[] | undefined);
+      if (dangers) {
+        askConfirm({
+          title: dangers.length === 1 ? "Run this statement?" : `Run ${dangers.length} risky statements?`, action: "Run", phrase: "run anyway",
+          body: <>{dangers.map((d, i) => <div key={i}><p className="font-medium">{d.reason}</p><pre className="whitespace-pre-wrap rounded bg-panel p-2 font-mono text-xs">{d.sql}</pre></div>)}<p className="text-soft">This cannot be undone.</p></>,
+          onConfirm: () => { void execute(text, true); },
+        });
+      } else { setResults([]); setError(message(e)); }
+    }
     running.current = false;
     setBusy(false);
   }
@@ -57,7 +67,7 @@ export function QueryView({ tabId, connectionId, schema, type, access, sql }: { 
       )}
       <div className="min-h-0 flex-1 overflow-auto" aria-live="polite">
         {error ? <Notice className="m-2">{error}</Notice> : result?.error ? <Notice className="m-2">{result.error}</Notice>
-          : result?.columns.length ? <ResultTable result={result} />
+          : result?.columns.length ? <ResultTable key={shown + result.sql + result.ms} result={result} />
           : result ? <Notice tone="ok" className="m-2">Done.{result.affected !== null && ` ${result.affected.toLocaleString("en-US")} rows affected.`}</Notice>
           : <p className="p-3 text-soft">Results appear here.</p>}
       </div>

@@ -3,7 +3,7 @@ import Cursor from "pg-cursor";
 import {
   CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
-  type RawResult, type RowsRequest, type TableInfo, type TableSchema,
+  type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
   Params, applyCheckEnums, budgeted, categorize, eachEdit, editSql, pickRowKey, whereFilters, checkNumber, column, type Dialect,
@@ -186,6 +186,26 @@ export class PostgresDriver implements DbDriver {
       });
       await c.query("COMMIT");
     });
+  }
+
+  /** One transaction: related tables go together, and a failure changes nothing. */
+  async tableAction(schema: string, action: TableAction, tables: string[], columns: string[]) {
+    const kinds = new Map((await this.q<{ name: string; relkind: string }>(
+      `SELECT c.relname AS name, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
+       WHERE s.nspname = $1 AND c.relname = ANY($2) AND c.relkind IN ('r','p','v','m','f')`, [schema, tables])).map((r) => [r.name, r.relkind]));
+    const missing = tables.find((t) => !kinds.has(t));
+    if (missing !== undefined) throw new DriverError(`Table "${missing}" does not exist in "${schema}".`);
+    const of = (...k: string[]) => tables.filter((t) => k.includes(kinds.get(t)!)).map((t) => `${quote(schema)}.${quote(t)}`).join(", ");
+    if (action !== "drop" && of("v", "m")) throw new DriverError("This only works on tables, not views.");
+    const sql = action === "truncate" ? [`TRUNCATE TABLE ${of("r", "p", "f")}`]
+      : action === "dropColumns" ? tables.map((t) => `ALTER TABLE ${quote(schema)}.${quote(t)} ${columns.map((c) => `DROP COLUMN ${quote(c)}`).join(", ")}`)
+      : ([["VIEW", of("v")], ["MATERIALIZED VIEW", of("m")], ["TABLE", of("r", "p")], ["FOREIGN TABLE", of("f")]] as const).filter(([, l]) => l).map(([k, l]) => `DROP ${k} ${l}`);
+    await this.withClient(async (c) => {
+      await c.query("BEGIN");
+      for (const s of sql) await c.query(s);
+      await c.query("COMMIT");
+    });
+    return tables.map((table) => ({ table, error: null }));
   }
 
   runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult> {

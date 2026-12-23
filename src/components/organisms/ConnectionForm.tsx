@@ -12,7 +12,7 @@ import { Field } from "../molecules/Field";
 
 const BLANK = { type: "postgres" as DbType, name: "", host: "", port: "5432", username: "", password: "", database: "", oracleMode: "service", ssl: "off", cacheEnabled: true };
 
-export function ConnectionForm({ initial }: { initial?: ConnectionDetails }) {
+export function ConnectionForm({ initial, folderId }: { initial?: ConnectionDetails; folderId?: number }) {
   const [form, setForm] = useState(initial ? { ...BLANK, ...initial, port: String(initial.port), password: "" } : BLANK);
   const [schemas, setSchemas] = useState<SchemaInfo[] | null>(null);
   const [selected, setSelected] = useState<string[]>(initial?.schemas ?? []);
@@ -51,7 +51,7 @@ export function ConnectionForm({ initial }: { initial?: ConnectionDetails }) {
   async function save() {
     setBusy("save"); setError(""); setDenied([]);
     try {
-      const data = { ...form, schemas: selected };
+      const data = { ...form, schemas: selected, folderId };
       await (initial ? api(`/api/connections/${initial.id}`, "PUT", data) : api("/api/connections", "POST", data));
       window.location.href = "/"; // full load: cached lists and rows may belong to the old details
     } catch (e) {

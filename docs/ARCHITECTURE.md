@@ -43,6 +43,21 @@ comparable original values. Every update and delete must hit exactly one row or 
 
 Doris has no transactions for this: edits apply one by one, and update/delete need a UNIQUE KEY table.
 
+## Right-click menus, selection and confirmations
+
+- `stores/overlay.ts` holds the one context menu and the one confirm dialog; `OverlayHost` draws them.
+  Call `onContext(event, label, () => entries)` to add a menu and `askConfirm({...})` to ask.
+- Text fields, and Shift + right-click, keep the browser's own menu.
+- `lib/use-selection.ts` gives every list the same rules: Ctrl/Cmd-click toggles, Shift-click selects
+  a range, Escape clears. A right-click inside the selection acts on all of it, outside on that item only.
+- Actions that cannot be undone set a `phrase` the user must type: deleting connections or groups,
+  truncating and dropping tables, dropping columns.
+- In query tabs the server answers 409 for `DROP`, `TRUNCATE`, `ALTER ... DROP`, and `DELETE`/`UPDATE`
+  without `WHERE`, until the request says `confirmed`. This protects against slips, not against attackers;
+  permissions do that.
+- Truncate and drop never cascade. Postgres runs the whole action in one transaction. Other databases go
+  table by table and report which ones failed.
+
 ## Enforcing read-only
 
 `server/sql.ts` classifies each statement. When the user lacks write or update, statements classed as

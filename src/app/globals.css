@@ -28,7 +28,8 @@ html, body { height: 100%; }
 body { background: var(--bg); color: var(--ink); font-size: 13px; line-height: 1.45; }
 button:not(:disabled), select, label:has(input[type="checkbox"]) { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
-input[type="checkbox"] { accent-color: var(--accent); }
+[role="menu"]:focus-visible { outline: none; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 .cm-editor { height: 100%; background: var(--bg); }
 .cm-editor.cm-focused { outline: none; }

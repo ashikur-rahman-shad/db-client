@@ -3,10 +3,10 @@ import type { FieldPacket, ResultSetHeader } from "mysql2";
 import {
   CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
-  type RawResult, type RowsRequest, type TableInfo, type TableSchema,
+  type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
-  Params, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
+  Params, actOnTables, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
 } from "./shared";
 
 const quote = (n: string) => `\`${n.replace(/`/g, "``")}\``;
@@ -213,6 +213,10 @@ export class MySqlDriver implements DbDriver {
       });
       if (!this.doris) await c.commit();
     }); // on error the connection is destroyed, which rolls back
+  }
+
+  tableAction(schema: string, action: TableAction, tables: string[], columns: string[]) {
+    return actOnTables(schema, action, tables, columns, quote, (t) => this.describeTable(schema, t), (sql) => this.q(sql));
   }
 
   async runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult> {

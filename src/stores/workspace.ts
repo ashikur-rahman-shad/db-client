@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
 export type ContentTab =
-  | { id: string; kind: "table"; table: string }
+  | { id: string; kind: "table"; table: string; view?: "data" | "schema" }
   | { id: string; kind: "query"; title: string; sql: string };
 export interface SchemaTab { name: string; tabs: ContentTab[]; active: string | null }
 export interface ConnectionTab { id: number; schemas: SchemaTab[]; active: string | null }
@@ -15,8 +15,9 @@ interface State {
   /** Tabs with uncommitted edits. Not saved across reloads. */
   dirty: Record<string, true>;
   openSchema(id: number, schema: string): void;
-  openTable(id: number, schema: string, table: string): void;
-  openQuery(id: number, schema: string): void;
+  openTable(id: number, schema: string, table: string, view?: "data" | "schema"): void;
+  setView(tab: string, view: "data" | "schema"): void;
+  openQuery(id: number, schema: string, sql?: string): void;
   showTab(id: number, schema: string, tab: string): void;
   setSql(tab: string, sql: string): void;
   closeConnection(id: number): void;
@@ -24,6 +25,7 @@ interface State {
   closeTab(id: number, schema: string, tab: string): void;
   setDirty(tab: string, dirty: boolean): void;
   toggleFolder(id: number): void;
+  setClosedFolders(ids: number[]): void;
   toggleConnection(id: number): void;
   /** Drops tabs whose connection or schema is no longer available. */
   prune(available: Map<number, string[]>): void;
@@ -32,6 +34,12 @@ interface State {
 const neighbour = <T,>(list: T[], i: number): T | undefined => list[i + 1] ?? list[i - 1];
 const toggle = (list: number[], id: number) => (list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
 export const tableTabId = (id: number, schema: string, table: string) => JSON.stringify([id, schema, table]);
+
+const patchTab = (s: State, tab: string, fn: (t: ContentTab) => ContentTab): Partial<State> => ({
+  connections: s.connections.map((c) => !c.schemas.some((x) => x.tabs.some((t) => t.id === tab)) ? c : {
+    ...c, schemas: c.schemas.map((x) => ({ ...x, tabs: x.tabs.map((t) => (t.id === tab ? fn(t) : t)) })),
+  }),
+});
 
 export const useWorkspace = create<State>()(persist((set) => {
   const editSchema = (s: State, id: number, schema: string, fn: (t: SchemaTab) => SchemaTab): Partial<State> => {
@@ -45,21 +53,19 @@ export const useWorkspace = create<State>()(persist((set) => {
   return {
     connections: [], active: null, closedFolders: [], openConnections: [], dirty: {},
     openSchema: (id, schema) => set((s) => editSchema(s, id, schema, (t) => t)),
-    openTable: (id, schema, table) => set((s) => editSchema(s, id, schema, (t) => {
+    openTable: (id, schema, table, view) => set((s) => editSchema(s, id, schema, (t) => {
       const tabId = tableTabId(id, schema, table);
-      return { ...t, active: tabId, tabs: t.tabs.some((x) => x.id === tabId) ? t.tabs : [...t.tabs, { id: tabId, kind: "table", table }] };
+      return { ...t, active: tabId, tabs: t.tabs.some((x) => x.id === tabId)
+        ? (view ? t.tabs.map((x) => (x.id === tabId && x.kind === "table" ? { ...x, view } : x)) : t.tabs) : [...t.tabs, { id: tabId, kind: "table", table, view }] };
     })),
-    openQuery: (id, schema) => set((s) => editSchema(s, id, schema, (t) => {
+    openQuery: (id, schema, sql = "") => set((s) => editSchema(s, id, schema, (t) => {
       const used = t.tabs.flatMap((x) => (x.kind === "query" ? [Number(x.title.replace("Query ", ""))] : []));
-      const tab: ContentTab = { id: crypto.randomUUID(), kind: "query", title: `Query ${Math.max(0, ...used) + 1}`, sql: "" };
+      const tab: ContentTab = { id: crypto.randomUUID(), kind: "query", title: `Query ${Math.max(0, ...used) + 1}`, sql };
       return { ...t, active: tab.id, tabs: [...t.tabs, tab] };
     })),
     showTab: (id, schema, tab) => set((s) => editSchema(s, id, schema, (t) => ({ ...t, active: tab }))),
-    setSql: (tab, sql) => set((s) => ({
-      connections: s.connections.map((c) => !c.schemas.some((x) => x.tabs.some((t) => t.id === tab)) ? c : {
-        ...c, schemas: c.schemas.map((x) => ({ ...x, tabs: x.tabs.map((t) => (t.id === tab && t.kind === "query" ? { ...t, sql } : t)) })),
-      }),
-    })),
+    setSql: (tab, sql) => set((s) => patchTab(s, tab, (t) => (t.kind === "query" ? { ...t, sql } : t))),
+    setView: (tab, view) => set((s) => patchTab(s, tab, (t) => (t.kind === "table" ? { ...t, view } : t))),
     closeConnection: (id) => set((s) => {
       const i = s.connections.findIndex((c) => c.id === id);
       return { connections: s.connections.filter((c) => c.id !== id), active: s.active === id ? neighbour(s.connections, i)?.id ?? null : s.active };
@@ -85,6 +91,7 @@ export const useWorkspace = create<State>()(persist((set) => {
       const { [tab]: _old, ...rest } = s.dirty;
       return { dirty: dirty ? { ...rest, [tab]: true } : rest };
     }),
+    setClosedFolders: (closedFolders) => set({ closedFolders }),
     toggleFolder: (id) => set((s) => ({ closedFolders: toggle(s.closedFolders, id) })),
     toggleConnection: (id) => set((s) => ({ openConnections: toggle(s.openConnections, id) })),
     prune: (available) => set((s) => {

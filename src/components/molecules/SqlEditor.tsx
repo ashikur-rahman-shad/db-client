@@ -7,7 +7,9 @@ import { EditorView, keymap } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { basicSetup } from "codemirror";
 import { useEffect, useRef } from "react";
+import { copyText } from "@/lib/clipboard";
 import type { DbType } from "@/lib/types";
+import { openMenu } from "@/stores/overlay";
 
 const DIALECT = { postgres: PostgreSQL, mysql: MySQL, doris: MySQL, mariadb: MariaSQL, oracle: PLSQL };
 const colors = HighlightStyle.define([
@@ -57,5 +59,21 @@ export default function SqlEditor({ type, initial, tables, onChange, onRun, runR
   useEffect(() => {
     view.current?.dispatch({ effects: lang.current.reconfigure(sql({ dialect: DIALECT[type], upperCaseKeywords: true, schema: Object.fromEntries((names ? names.split("\0") : []).map((n) => [n.replace(/\./g, "\\."), []])) })) });
   }, [names, type]);
-  return <div ref={host} className="h-full min-h-0" />;
+  const menu = (e: React.MouseEvent) => {
+    const v = view.current;
+    if (!v || (e.shiftKey && e.button === 2)) return;
+    e.preventDefault(); e.stopPropagation();
+    const sel = v.state.selection.main, text = v.state.sliceDoc(sel.from, sel.to);
+    const put = (insert: string) => { const s = v.state.selection.main; v.dispatch({ changes: { from: s.from, to: s.to, insert }, selection: { anchor: s.from + insert.length } }); v.focus(); };
+    openMenu(e.clientX, e.clientY, "SQL", [
+      { label: text ? "Run selection" : "Run all", hint: "⌘/Ctrl+Enter", onSelect: () => runRef.current?.() }, "-",
+      { label: "Cut", disabled: !text, onSelect: () => { void copyText(text); put(""); } }, { label: "Copy", disabled: !text, onSelect: () => copyText(text) },
+      // Reading the clipboard needs HTTPS or localhost. Ctrl/Cmd+V always works.
+      { label: "Paste", disabled: !navigator.clipboard?.readText, onSelect: () => navigator.clipboard.readText().then(put, () => v.focus()) },
+      { label: "Select all", onSelect: () => { v.dispatch({ selection: { anchor: 0, head: v.state.doc.length } }); v.focus(); } },
+    ]);
+  };
+  // macOS selects the word under a right-click, which would turn "Run all" into running that word.
+  const keepSelection = (e: React.MouseEvent) => { if (e.button === 2 || (e.button === 0 && e.ctrlKey && /Mac/.test(navigator.platform))) { e.preventDefault(); e.stopPropagation(); view.current?.focus(); } };
+  return <div ref={host} onMouseDownCapture={keepSelection} onContextMenuCapture={menu} className="h-full min-h-0" />;
 }

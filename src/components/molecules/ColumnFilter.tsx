@@ -3,16 +3,27 @@ import { useEffect, useRef, useState } from "react";
 import { OP_LABELS, needsValue, opsFor } from "@/lib/filters";
 import type { Column, Filter, FilterOp } from "@/lib/types";
 
-export function ColumnFilter({ column, onChange }: { column: Column; onChange: (f: Filter | null) => void }) {
+export function ColumnFilter({ column, filter, onChange }: { column: Column; filter: Filter | undefined; onChange: (f: Filter | null) => void }) {
   const ops = opsFor(column.category);
-  const [op, setOp] = useState<FilterOp>(ops[0]);
-  const [value, setValue] = useState("");
+  const [op, setOp] = useState<FilterOp>(filter?.op ?? ops[0]);
+  const [value, setValue] = useState(filter?.value ?? "");
+  const sent = useRef<Filter | null>(filter ?? null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => {
+    if ((filter ?? null) === sent.current) return; // our own change coming back
+    clearTimeout(timer.current);
+    sent.current = filter ?? null;
+    if (filter) setOp(filter.op);
+    setValue(filter?.value ?? "");
+  }, [filter]);
 
   const send = (o: FilterOp, v: string, wait = 0) => {
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => onChange(!needsValue(o) || v !== "" ? { column: column.name, op: o, value: needsValue(o) ? v : "" } : null), wait);
+    timer.current = setTimeout(() => {
+      sent.current = !needsValue(o) || v !== "" ? { column: column.name, op: o, value: needsValue(o) ? v : "" } : null;
+      onChange(sent.current);
+    }, wait);
   };
   const cls = "h-6 min-w-0 rounded border border-line bg-bg px-1 text-xs font-normal text-ink";
   const pick = column.enumValues && (op === "eq" || op === "ne");

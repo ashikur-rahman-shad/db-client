@@ -19,6 +19,8 @@ export const POST = route(async (req, p) => {
     const missing = [s.needs.write && !write && "write", s.needs.update && !update && "update"].filter(Boolean);
     if (missing.length) throw new HttpError(403, `You need ${missing.join(" and ")} permission to run: ${s.sql.slice(0, 80)}`);
   }
+  const dangers = statements.filter((s) => s.danger).map((s) => ({ reason: s.danger, sql: s.sql.slice(0, 200) }));
+  if (dangers.length && b.confirmed !== true) throw new HttpError(409, "These statements need confirmation.", { dangers });
   const results: QueryResult[] = [];
   for (const s of statements) {
     const start = performance.now();

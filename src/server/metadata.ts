@@ -1,4 +1,4 @@
-import type { Cached, TableInfo, TableSchema } from "@/lib/types";
+import type { Cached, TableAction, TableInfo, TableSchema } from "@/lib/types";
 import { dbCall, type Opened } from "./access";
 import { get, run } from "./db";
 
@@ -37,3 +37,15 @@ export function rememberCount(o: Opened, schema: string, table: string, rows: nu
   run("UPDATE metadata_cache SET payload=? WHERE connection_id=? AND schema_name=? AND table_name=''", JSON.stringify(list), o.row.id, schema);
 }
 export const clearMetadata = (connectionId: number) => run("DELETE FROM metadata_cache WHERE connection_id=?", connectionId);
+
+/** Applies a finished table action to the cache, so nothing needs to be read again. */
+export function afterTableAction(o: Opened, schema: string, action: TableAction, tables: string[]) {
+  const key = [o.row.id, schema] as const;
+  if (action !== "truncate") for (const t of tables) run("DELETE FROM metadata_cache WHERE connection_id=? AND schema_name=? AND table_name=?", ...key, t);
+  const hit = get<{ payload: string }>("SELECT payload FROM metadata_cache WHERE connection_id=? AND schema_name=? AND table_name=''", ...key);
+  if (!hit || action === "dropColumns") return;
+  const list = JSON.parse(hit.payload) as TableInfo[];
+  const next = action === "drop" ? list.filter((t) => !tables.includes(t.name))
+    : list.map((t) => (tables.includes(t.name) ? { ...t, rows: 0, estimated: false } : t));
+  run("UPDATE metadata_cache SET payload=? WHERE connection_id=? AND schema_name=? AND table_name=''", JSON.stringify(next), ...key);
+}

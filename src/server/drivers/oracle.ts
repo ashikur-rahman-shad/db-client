@@ -2,10 +2,10 @@ import oracledb from "oracledb";
 import {
   COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
-  type RawResult, type RowsRequest, type TableInfo, type TableSchema,
+  type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
-  Params, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
+  Params, actOnTables, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
 } from "./shared";
 
 const quote = (n: string) => {
@@ -236,6 +236,10 @@ export class OracleDriver implements DbDriver {
       });
       await c.commit();
     });
+  }
+
+  tableAction(schema: string, action: TableAction, tables: string[], columns: string[]) {
+    return actOnTables(schema, action, tables, columns, quote, (t) => this.describeTable(schema, t), (sql) => this.withConn((c) => c.execute(sql)));
   }
 
   runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult> {

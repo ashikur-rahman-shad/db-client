@@ -65,12 +65,42 @@ export function renameFolder(userId: number, id: number, name: string) {
   own(userId, id);
   run("UPDATE folders SET name=? WHERE id=?", name, id);
 }
-/** The folder's contents move up to its parent. */
-export function deleteFolder(userId: number, id: number) {
-  tx(() => {
-    const f = own(userId, id);
-    run("UPDATE folders SET parent_id=? WHERE parent_id=?", f.parent_id, id);
-    run("UPDATE placements SET folder_id=? WHERE folder_id=? AND user_id=?", f.parent_id, id, userId);
-    run("DELETE FROM folders WHERE id=?", id);
+/** The folder's contents move up to its parent. The caller owns the transaction. */
+function dissolve(userId: number, id: number) {
+  const f = own(userId, id);
+  run("UPDATE folders SET parent_id=? WHERE parent_id=?", f.parent_id, id);
+  run("UPDATE placements SET folder_id=? WHERE folder_id=? AND user_id=?", f.parent_id, id, userId);
+  run("DELETE FROM folders WHERE id=?", id);
+}
+
+/**
+ * Deletes folders and connections in one step and returns the deleted connection ids.
+ * With `contents`, everything inside the folders goes too, except connections owned by others.
+ */
+export function deleteItems(userId: number, folderIds: number[], connectionIds: number[], contents: boolean): number[] {
+  return tx(() => {
+    const doomed = new Set(connectionIds);
+    for (const id of folderIds) own(userId, id);
+    if (contents) {
+      for (const id of folderIds) {
+        for (const c of all<{ id: number }>(
+          `WITH RECURSIVE f(id) AS (SELECT ?1 UNION SELECT x.id FROM folders x JOIN f ON x.parent_id = f.id)
+           SELECT c.id FROM placements p JOIN connections c ON c.id = p.connection_id
+           WHERE p.user_id = ?2 AND c.owner_id = ?2 AND p.folder_id IN (SELECT id FROM f)`, id, userId)) doomed.add(c.id);
+      }
+    }
+    for (const id of doomed) {
+      if (!run("DELETE FROM connections WHERE id=? AND owner_id=?", id, userId).changes) throw new HttpError(404, "Connection not found, or you are not its owner.");
+    }
+    // Subfolders are removed by the foreign key; a selected one may already be gone.
+    for (const id of folderIds) if (contents) run("DELETE FROM folders WHERE id=?", id); else dissolve(userId, id);
+    return [...doomed];
   });
 }
+
+export function placeConnection(userId: number, connectionId: number, folderId: number) {
+  own(userId, folderId);
+  const max = get<{ p: number | null }>("SELECT max(position) AS p FROM placements WHERE user_id=?", userId)?.p ?? 0;
+  run("INSERT INTO placements (user_id, connection_id, folder_id, position) VALUES (?,?,?,?)", userId, connectionId, folderId, max + 1);
+}
+export const ownsFolder = (userId: number, id: number) => !!get("SELECT 1 FROM folders WHERE id=? AND user_id=?", id, userId);
