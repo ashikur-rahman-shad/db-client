@@ -1,7 +1,7 @@
 // Needs: test/start-dbs.sh <dir>, then LIVE_DB=1 npm test
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ConnectionParams, DbType, Edit, TableSchema } from "@/lib/types";
-import { createDriver } from "@/server/drivers";
+import { createDriver, getDriver } from "@/server/drivers";
 import type { DbDriver } from "@/server/drivers/types";
 
 const base = (type: DbType, port: number, username: string, database: string): ConnectionParams =>
@@ -124,6 +124,38 @@ describe.runIf(process.env.LIVE_DB).each(["postgres", "mysql"] as const)("%s", (
     expect((await d.describeTable("live", "a_parent")).columns.map((c) => c.name)).toEqual(["id"]);
     expect((await act("drop", ["a_parent", "b_child", "z_view"])).every((r) => r.error === null)).toBe(true);
     expect((await d.listTables("live")).some((t) => /a_parent|b_child|z_view/.test(t.name))).toBe(false);
+  });
+  it("serves 30 users at once through few connections", async () => {
+    // Postgres allows this login 2 connections, fewer than the app would like to use.
+    if (type === "postgres") { await q("DROP ROLE IF EXISTS few"); await q("CREATE ROLE few LOGIN CONNECTION LIMIT 2"); await q("GRANT USAGE ON SCHEMA live TO few"); await q("GRANT SELECT ON ALL TABLES IN SCHEMA live TO few"); }
+    const params = type === "postgres" ? { ...PARAMS.postgres, username: "few" } : PARAMS.mysql;
+    let peak = 0;
+    const watch = setInterval(() => { peak = Math.max(peak, getDriver(params, 0).stats().open); }, 2);
+    const id = type === "postgres" ? "pg_backend_pid()" : "connection_id()", nap = type === "postgres" ? "pg_sleep(0.02)" : "sleep(0.02)";
+    const work = Array.from({ length: 30 }, async (_, u) => {
+      const mine = getDriver(params, u + 1);
+      const m = await mine.describeTable("live", "t");
+      const [r, n] = await Promise.all([mine.fetchRows("live", "t", m, { filters: [], sort: null, page: u % 3, pageSize: 20 }), mine.countRows("live", "t", m, [])]);
+      const x = await mine.runQuery("live", `SELECT ${id}, ${nap}`, { readOnly: true, maxRows: 5 });
+      return [r.rows.length, n! > 100, x.rows[0][0]];
+    });
+    const all = await Promise.all(work);
+    clearInterval(watch);
+    expect(all.every(([rows, counted]) => rows === 20 && counted)).toBe(true);
+    expect(peak).toBeLessThanOrEqual(5);
+    expect(new Set(all.map((x) => x[2])).size).toBeLessThanOrEqual(5); // connections are reused, not reopened
+  }, 40_000);
+  it("shares one pool between saved connections and resets sessions between users", async () => {
+    const params = PARAMS[type], a = getDriver(params, 1), b = getDriver({ ...params }, 2);
+    const run = (d: DbDriver, sql: string) => d.runQuery("live", sql, { readOnly: false, maxRows: 5 });
+    const id = type === "postgres" ? "SELECT pg_backend_pid()" : "SELECT connection_id()";
+    const first = (await run(a, id)).rows[0][0];
+    await run(a, type === "postgres" ? "SET search_path TO hidden" : "SET @secret = 'x', SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
+    await run(a, "CREATE TEMPORARY TABLE scratch (a int)");
+    expect((await run(b, id)).rows[0][0]).toBe(first);
+    await expect(run(b, "SELECT * FROM scratch")).rejects.toThrow();
+    if (type === "postgres") expect((await run(b, "SHOW search_path")).rows[0][0]).toBe("live, public");
+    else { expect((await run(b, "SELECT @secret")).rows[0][0]).toBeNull(); expect((await run(b, "SELECT 'a\\\\b', 'é'")).rows[0]).toEqual(["a\\b", "é"]); }
   });
   it("hides schemas without access", async () => {
     if (type !== "postgres") return;

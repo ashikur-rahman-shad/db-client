@@ -1,12 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import pg from "pg";
 import Cursor from "pg-cursor";
 import {
-  CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
+  CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, IDLE_TIMEOUT, MAX_CONNECTIONS, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
   type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
-  Params, applyCheckEnums, budgeted, categorize, eachEdit, editSql, pickRowKey, whereFilters, checkNumber, column, type Dialect,
+  Params, applyCheckEnums, categorize, eachEdit, editSql, fillCounts, pickRowKey, whereFilters, checkNumber, column, type Dialect,
 } from "./shared";
 
 const quote = (n: string) => `"${n.replace(/"/g, '""')}"`;
@@ -32,7 +33,7 @@ export class PostgresDriver implements DbDriver {
     this.pool = new pg.Pool({
       host: c.host, port: c.port, user: c.username, password: c.password, database: c.database,
       ssl: c.ssl === "off" ? false : { rejectUnauthorized: c.ssl === "verify" },
-      max: 5, idleTimeoutMillis: 60_000, connectionTimeoutMillis: CONNECT_TIMEOUT,
+      max: MAX_CONNECTIONS, min: 1, idleTimeoutMillis: IDLE_TIMEOUT, connectionTimeoutMillis: CONNECT_TIMEOUT,
       statement_timeout: STATEMENT_TIMEOUT, application_name: "db-client",
     });
     this.pool.on("error", () => {}); // idle connection dropped; the pool replaces it
@@ -41,22 +42,42 @@ export class PostgresDriver implements DbDriver {
   close() { return this.pool.end(); }
 
   private async q<T = Record<string, string>>(text: string, values: unknown[] = []) {
-    return (await this.pool.query({ text, values })).rows as T[];
+    return (await this.simple({ text, values })).rows as T[];
   }
 
-  private async withClient<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+  private held = new AsyncLocalStorage<pg.PoolClient>();
+  private broken = new WeakSet<pg.PoolClient>();
+
+  async session<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.held.getStore()) return fn();
     const c = await this.pool.connect();
-    let failed: Error | undefined;
     try {
-      return await fn(c);
-    } catch (e) {
-      failed = e as Error;
-      throw e;
+      return await this.held.run(c, fn);
     } finally {
-      // Roll back whatever is open and drop session state such as search_path.
-      const clean = await c.query("ROLLBACK").then(() => c.query("DISCARD ALL")).then(() => true, () => false);
-      c.release(clean ? undefined : failed ?? new Error("reset failed"));
+      c.release(this.broken.has(c));
     }
+  }
+  private lease<T>(fn: (c: pg.PoolClient) => Promise<T>) {
+    return this.session(() => fn(this.held.getStore()!));
+  }
+  stats() { return { open: this.pool.totalCount, idle: this.pool.idleCount }; }
+  async trim() {
+    for (let n = this.pool.idleCount; n > 0 && this.pool.idleCount > 0; n--) (await this.pool.connect()).release(true);
+  }
+
+  private simple(config: pg.QueryConfig | pg.QueryArrayConfig) {
+    return this.lease((c) => c.query(config as pg.QueryConfig));
+  }
+
+  private withClient<T>(fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
+    return this.lease(async (c) => {
+      try {
+        return await fn(c);
+      } finally {
+        // Roll back whatever is open and drop session state such as search_path.
+        await c.query("ROLLBACK").then(() => c.query("DISCARD ALL")).catch(() => this.broken.add(c));
+      }
+    });
   }
 
   async listSchemas() {
@@ -79,18 +100,17 @@ export class PostgresDriver implements DbDriver {
       rows: r.relkind === "v" || r.relkind === "f" || r.n < 0 ? null : Math.round(r.n), estimated: true,
     }));
     const todo = out.filter((t, i) => rows[i].readable && t.kind === "table" && rows[i].relkind !== "f" && (t.rows === null || t.rows < EXACT_COUNT_LIMIT));
-    await budgeted(todo, 3, 8_000, async (t) => {
-      const n = await this.count(`SELECT count(*) AS n FROM ${quote(schema)}.${quote(t.name)}`, [], 2_000);
-      if (n !== null) { t.rows = n; t.estimated = false; }
-    });
+    await fillCounts(todo, (t) => `${quote(schema)}.${quote(t)}`, (sql, n) => this.counts(sql, [], 3_000, n));
     return out;
   }
 
-  private count(sql: string, values: unknown[], ms: number) {
+  private counts(sql: string, values: unknown[], ms: number, size = 1): Promise<number[] | null> {
     return this.withClient(async (c) => {
       await c.query("BEGIN READ ONLY");
       await c.query(`SET LOCAL statement_timeout = ${ms}`);
-      return Number((await c.query(sql, values)).rows[0].n);
+      const out = new Array<number>(size).fill(0);
+      for (const r of (await c.query(sql, values)).rows) out[Number(r.i)] = Number(r.n);
+      return out;
     }).catch((e) => {
       if (e.code === "57014") return null; // timed out
       throw e;
@@ -102,8 +122,7 @@ export class PostgresDriver implements DbDriver {
       `SELECT c.oid::text AS oid, c.relkind FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace
        WHERE s.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p','v','m','f')`, [schema, table]);
     if (!rel) throw new DriverError(`Table "${table}" does not exist in "${schema}".`);
-    const [cols, cons, idx] = await Promise.all([
-      this.q<{ name: string; type: string; base: string; notnull: boolean; def: string | null; identity: string; generated: string; comment: string | null; labels: string[] | null }>(
+    const cols = await this.q<{ name: string; type: string; base: string; notnull: boolean; def: string | null; identity: string; generated: string; comment: string | null; labels: string[] | null }>(
         `SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type,
            format_type(CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END, NULL) AS base,
            (a.attnotnull OR t.typnotnull) AS "notnull", pg_get_expr(d.adbin, d.adrelid) AS def, a.attidentity AS identity,
@@ -112,8 +131,8 @@ export class PostgresDriver implements DbDriver {
              WHERE e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END) AS labels
          FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, [rel.oid]),
-      this.q<{ name: string; contype: string; def: string; cols: string[] | null; ref_schema: string | null; ref_table: string | null; ref_cols: string[] | null }>(
+         WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, [rel.oid]);
+    const cons = await this.q<{ name: string; contype: string; def: string; cols: string[] | null; ref_schema: string | null; ref_table: string | null; ref_cols: string[] | null }>(
         `SELECT k.conname AS name, k.contype, pg_get_constraintdef(k.oid) AS def,
            (SELECT array_agg(a.attname::text ORDER BY x.o) FROM unnest(k.conkey) WITH ORDINALITY x(n, o)
              JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = x.n) AS cols,
@@ -121,15 +140,14 @@ export class PostgresDriver implements DbDriver {
            (SELECT array_agg(a.attname::text ORDER BY x.o) FROM unnest(k.confkey) WITH ORDINALITY x(n, o)
              JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = x.n) AS ref_cols
          FROM pg_constraint k LEFT JOIN pg_class rc ON rc.oid = k.confrelid LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-         WHERE k.conrelid = $1::oid ORDER BY k.contype, k.conname`, [rel.oid]),
-      this.q<{ name: string; uniq: boolean; plain: boolean; method: string; cols: string[] }>(
+         WHERE k.conrelid = $1::oid ORDER BY k.contype, k.conname`, [rel.oid]);
+    const idx = await this.q<{ name: string; uniq: boolean; plain: boolean; method: string; cols: string[] }>(
         `SELECT i.relname AS name, x.indisunique AS uniq, (x.indpred IS NULL AND x.indexprs IS NULL AND x.indisvalid) AS plain, am.amname AS method,
            (SELECT array_agg(COALESCE(a.attname::text, pg_get_indexdef(x.indexrelid, n, true)) ORDER BY n)
              FROM generate_series(1, x.indnkeyatts) n
              LEFT JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[n - 1] AND x.indkey[n - 1] > 0) AS cols
          FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam
-         WHERE x.indrelid = $1::oid ORDER BY x.indisprimary DESC, i.relname`, [rel.oid]),
-    ]);
+         WHERE x.indrelid = $1::oid ORDER BY x.indisprimary DESC, i.relname`, [rel.oid]);
     const columns: Column[] = cols.map((c) => ({
       name: c.name, type: c.type,
       category: c.labels ? "enum" : c.base.endsWith("[]") ? "other" : categorize(c.base),
@@ -165,15 +183,15 @@ export class PostgresDriver implements DbDriver {
     const text = `SELECT ${list} FROM ${quote(schema)}.${quote(table)}${where}` +
       (order.length ? ` ORDER BY ${order.join(", ")}` : "") +
       ` LIMIT ${req.pageSize + 1} OFFSET ${req.page * req.pageSize}`;
-    const r = await this.pool.query({ text, values: p.values, rowMode: "array", types: textTypes });
-    const rows = r.rows as Cell[][];
+    const r = await this.simple({ text, values: p.values, rowMode: "array", types: textTypes });
+    const rows = r.rows as unknown as Cell[][];
     return { columns: meta.columns.map((c) => c.name), rows: rows.slice(0, req.pageSize), hasMore: rows.length > req.pageSize };
   }
 
   countRows(schema: string, table: string, meta: TableSchema, filters: Filter[]) {
     const p = dialect.params();
     const where = whereFilters(dialect, p, meta.columns, filters);
-    return this.count(`SELECT count(*) AS n FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT);
+    return this.counts(`SELECT 0 AS i, count(*) AS n FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT).then((n) => n && n[0]);
   }
 
   applyEdits(schema: string, table: string, meta: TableSchema, edits: Edit[]) {

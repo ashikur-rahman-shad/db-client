@@ -22,13 +22,14 @@ export const POST = route(async (req, p) => {
   const dangers = statements.filter((s) => s.danger).map((s) => ({ reason: s.danger, sql: s.sql.slice(0, 200) }));
   if (dangers.length && b.confirmed !== true) throw new HttpError(409, "These statements need confirmation.", { dangers });
   const results: QueryResult[] = [];
-  for (const s of statements) {
+  for (const [i, s] of statements.entries()) {
     const start = performance.now();
     const base = { sql: s.sql, columns: [], rows: [], truncated: false, affected: null, error: null };
     // Without full rights, reads also run in a read-only transaction: the database is the real guard.
     const readOnly = !(write && update) && !s.needs.write && !s.needs.update;
     try {
-      const r = await o.driver.runQuery(schema, s.sql, { readOnly, maxRows: MAX_ROWS });
+      // Closing the page while waiting in line cancels. Once a script has started, it finishes.
+      const r = await o.driver.runQuery(schema, s.sql, { readOnly, maxRows: MAX_ROWS, signal: i === 0 ? req.signal : undefined });
       results.push({ ...base, ...r, rows: r.rows.slice(0, MAX_ROWS), truncated: r.rows.length > MAX_ROWS, ms: Math.round(performance.now() - start) });
       if (s.ddl) clearMetadata(o.row.id);
     } catch (e) {

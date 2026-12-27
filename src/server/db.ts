@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS connections (
   name TEXT NOT NULL, type TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
   username TEXT NOT NULL, password TEXT NOT NULL, database TEXT NOT NULL DEFAULT '',
   oracle_mode TEXT NOT NULL DEFAULT 'service', ssl TEXT NOT NULL DEFAULT 'off',
-  schemas TEXT NOT NULL, cache_enabled INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1);
+  schemas TEXT NOT NULL, cache_enabled INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1,
+  description TEXT NOT NULL DEFAULT '', hide_schema INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS connection_shares (
   id INTEGER PRIMARY KEY, connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
   user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS connection_shares (
 CREATE TABLE IF NOT EXISTS folders (
   id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
-  name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);
+  name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS placements (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
@@ -44,7 +45,25 @@ CREATE TABLE IF NOT EXISTS metadata_cache (
   PRIMARY KEY (connection_id, schema_name, table_name));
 `;
 
-const store = globalThis as unknown as { __appDb?: DatabaseSync };
+/** Columns added after the first release, for databases created before them. */
+const ADDED = [["connections", "description", "TEXT NOT NULL DEFAULT ''"], ["folders", "description", "TEXT NOT NULL DEFAULT ''"],
+  ["connections", "hide_schema", "INTEGER NOT NULL DEFAULT 0"]];
+
+function upgrade(d: DatabaseSync) {
+  d.exec("BEGIN IMMEDIATE"); // two processes may start at once
+  try {
+    for (const [table, column, type] of ADDED) {
+      if (!d.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?").get(table, column)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
+    d.exec("COMMIT");
+  } catch (e) {
+    d.exec("ROLLBACK");
+    throw e;
+  }
+}
+
+const store = globalThis as unknown as { __appDb?: DatabaseSync; __appDbSchema?: string };
+const CURRENT = SCHEMA + JSON.stringify(ADDED);
 
 export function db(): DatabaseSync {
   if (!store.__appDb) {
@@ -53,8 +72,13 @@ export function db(): DatabaseSync {
     const d = new DatabaseSync(file);
     fs.chmodSync(file, 0o600); // holds plain-text connection passwords
     d.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
-    d.exec(SCHEMA);
     store.__appDb = d;
+  }
+  // `next dev` swaps code while the connection stays open, so this also runs when the schema changed since.
+  if (store.__appDbSchema !== CURRENT) {
+    store.__appDb.exec(SCHEMA);
+    upgrade(store.__appDb);
+    store.__appDbSchema = CURRENT;
   }
   return store.__appDb;
 }

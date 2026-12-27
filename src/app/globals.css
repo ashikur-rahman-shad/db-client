@@ -1,22 +1,59 @@
 @import "tailwindcss";
 
-:root {
+/* The script in lib/themes.ts always sets data-theme on <html>. Setting it on any element re-colours what is inside. */
+:root, [data-theme="light"] {
   color-scheme: light;
   --bg: #ffffff; --panel: #f4f6f7; --raised: #ffffff; --hover: #e8ecee; --line: #d9dfe2;
   --ink: #17211f; --soft: #56635f; --faint: #6f7c78;
   --accent: #0b6e5f; --accent-ink: #ffffff; --accent-soft: #dcefeb;
   --danger: #b42318;
+  --strip: #f4f6f7;
   --old: #fff3bf; --new: #d3f5dc; --gone: #ffd9d6; --new-strong: #9be3b0;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #121716; --panel: #181f1d; --raised: #1e2624; --hover: #27312e; --line: #2e3936;
-    --ink: #e6ecea; --soft: #a3b0ac; --faint: #84918d;
-    --accent: #4fc3ae; --accent-ink: #06201b; --accent-soft: #1b3a34;
-    --danger: #ff8a80;
-    --old: #4a3f12; --new: #15402a; --gone: #55211f; --new-strong: #22653f;
-  }
+[data-theme="sepia"] {
+  color-scheme: light;
+  --bg: #fbf5e9; --panel: #f3ead8; --raised: #fdf9f0; --hover: #e9dec8; --line: #dccfb5;
+  --ink: #33291b; --soft: #66563e; --faint: #7d6c52;
+  --accent: #8a4b14; --accent-ink: #ffffff; --accent-soft: #f0dcbf;
+  --danger: #a82a1c;
+  --strip: #f4ebda;
+  --old: #fbe79a; --new: #d2ebc0; --gone: #f8cfc2; --new-strong: #a5d58c;
+}
+[data-theme="sky"] {
+  color-scheme: light;
+  --bg: #ffffff; --panel: #f1f6fc; --raised: #ffffff; --hover: #e1ebf7; --line: #cfdceb;
+  --ink: #14202e; --soft: #4d5f74; --faint: #67788c;
+  --accent: #1760b5; --accent-ink: #ffffff; --accent-soft: #dbe9fa;
+  --danger: #b42318;
+  --strip: #f2f6fa;
+  --old: #fff3bf; --new: #d3f5dc; --gone: #ffd9d6; --new-strong: #9be3b0;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121716; --panel: #181f1d; --raised: #1e2624; --hover: #27312e; --line: #2e3936;
+  --ink: #e6ecea; --soft: #a3b0ac; --faint: #84918d;
+  --accent: #4fc3ae; --accent-ink: #06201b; --accent-soft: #1b3a34;
+  --danger: #ff8a80;
+  --strip: #1a211f;
+  --old: #4a3f12; --new: #15402a; --gone: #55211f; --new-strong: #22653f;
+}
+[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg: #0f1524; --panel: #151d30; --raised: #1b253c; --hover: #243150; --line: #2b3958;
+  --ink: #e4eaf6; --soft: #a2b0cb; --faint: #8291b0;
+  --accent: #7fb2ff; --accent-ink: #081a36; --accent-soft: #1f3763;
+  --danger: #ff8f8a;
+  --strip: #171f33;
+  --old: #4b4216; --new: #14432f; --gone: #57242c; --new-strong: #216846;
+}
+[data-theme="graphite"] {
+  color-scheme: dark;
+  --bg: #1b1b1c; --panel: #222223; --raised: #2a2a2b; --hover: #343436; --line: #3d3d40;
+  --ink: #ececec; --soft: #b0b0b2; --faint: #929295;
+  --accent: #f0a45d; --accent-ink: #2b1602; --accent-soft: #4a3420;
+  --danger: #ff8f85;
+  --strip: #242425;
+  --old: #51450f; --new: #1b472d; --gone: #5c2825; --new-strong: #286b43;
 }
 @theme inline {
   --color-bg: var(--bg); --color-panel: var(--panel); --color-raised: var(--raised); --color-hover: var(--hover); --color-line: var(--line);

@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import useSWR from "swr";
 import { api, fetcher, message } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
-import { itemKey, moveItems, same, within, type Where } from "@/lib/tree";
+import { itemKey, moveItems, same, withAbout, within, type Where } from "@/lib/tree";
 import type { ConnectionSummary, Tree, TreeItem } from "@/lib/types";
 import { useSelection } from "@/lib/use-selection";
 import { askConfirm, onContext, type Choice, type MenuEntry } from "@/stores/overlay";
@@ -22,6 +22,9 @@ import { ShareDialog } from "./ShareDialog";
 const NO_ITEMS: TreeItem[] = [];
 const go = (url: string) => { window.location.href = url; };
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** Takes only the space the name leaves free. */
+const About = ({ text }: { text: string }) => text ? <span className="min-w-0 flex-1 basis-0 truncate text-xs text-soft" title={text}>{text}</span> : null;
 
 export function ConnectionTree() {
   const { data, error, mutate } = useSWR<Tree>("/api/tree", fetcher);
@@ -54,9 +57,9 @@ export function ConnectionTree() {
     void act(() => mutate(api<Tree>("/api/tree", "PUT", { items: next }), { optimisticData: { ...data, items: next }, revalidate: false }));
   };
   const newFolder = (parentId: number | null, contents: TreeItem[] = []) => setDialog({
-    title: parentId ? `New folder in ${folderName(parentId)}` : "New folder", label: "Folder name", action: "Create",
-    onSubmit: async (name) => {
-      const { id } = await api<{ id: number }>("/api/folders", "POST", { name, parentId });
+    title: parentId ? `New folder in ${folderName(parentId)}` : "New folder", label: "Folder name", action: "Create", description: "",
+    onSubmit: async (name, description) => {
+      const { id } = await api<{ id: number }>("/api/folders", "POST", { name, description, parentId });
       if (!contents.length) return;
       const folder: TreeItem = { kind: "folder", id, parentId };
       await api("/api/tree", "PUT", { items: moveItems([folder, ...items], contents, folder, "inside") });
@@ -119,7 +122,8 @@ export function ConnectionTree() {
     if (item.kind === "folder") return [
       { label: "New connection here", onSelect: () => go(`/connections/new?folder=${item.id}`) },
       { label: "New subfolder", onSelect: () => newFolder(item.id) },
-      { label: "Rename", onSelect: () => setDialog({ title: "Rename folder", label: "Folder name", action: "Rename", initial: folderName(item.id), onSubmit: (name) => api(`/api/folders/${item.id}`, "PATCH", { name }) }) },
+      { label: "Edit name and description", onSelect: () => setDialog({ title: "Edit folder", label: "Folder name", action: "Save", initial: folderName(item.id), description: data!.folders.find((f) => f.id === item.id)?.description ?? "",
+        onSubmit: (name, description) => api(`/api/folders/${item.id}`, "PATCH", { name, description }) }) },
       ...move, { label: "Delete folder…", danger: true, onSelect: () => askDelete([item]) },
     ];
     const c = connectionOf(item);
@@ -129,7 +133,9 @@ export function ConnectionTree() {
       only !== null ? { label: "Open", onSelect: () => w.openSchema(c.id, only) } : { label: openConnections.includes(c.id) ? "Hide schemas" : "Show schemas", onSelect: () => w.toggleConnection(c.id) },
       only !== null && { label: "New query", onSelect: () => w.openQuery(c.id, only) },
       { label: "Copy name", onSelect: () => copyText(c.name) }, "-",
-      c.access.owner && { label: "Edit", onSelect: () => go(`/connections/${c.id}/edit`) }, c.access.owner && { label: "Share", onSelect: () => setSharing(c) },
+      c.access.owner && { label: "Edit name and description", onSelect: () => setDialog({ title: "Edit connection", label: "Name", action: "Save", initial: c.name, description: c.description, descriptionHint: "Everyone you share this with can read it.",
+        onSubmit: (name, description) => api(`/api/connections/${c.id}`, "PATCH", { name, description }) }) },
+      c.access.owner && { label: "Edit connection", onSelect: () => go(`/connections/${c.id}/edit`) }, c.access.owner && { label: "Share", onSelect: () => setSharing(c) },
       ...move, c.access.owner && { label: "Delete connection…", danger: true, onSelect: () => askDelete([item]) },
     ];
   }
@@ -171,7 +177,7 @@ export function ConnectionTree() {
       const open = !closedFolders.includes(f.id), toggle = () => w.toggleFolder(f.id);
       return (
         <li key={`f${f.id}`}>
-          {row(item, depth, f.name, { expandable: true, expanded: open }, <><FolderIcon size={14} className="shrink-0 text-soft" aria-hidden /><span className="truncate font-medium">{f.name}</span></>, toggle, toggle)}
+          {row(item, depth, f.name, { expandable: true, expanded: open }, <><FolderIcon size={14} className="shrink-0 text-soft" aria-hidden /><span className="truncate font-medium" title={withAbout(f.name, f.description)}>{f.name}</span><About text={f.description} /></>, toggle, toggle)}
           {open && <ul>{render(f.id, depth + 1)}{!items.some((i) => i.parentId === f.id) && <li style={{ paddingLeft: depth * 14 + 40 }} className="py-0.5 text-xs text-faint">Empty</li>}</ul>}
         </li>
       );
@@ -183,7 +189,7 @@ export function ConnectionTree() {
     return (
       <li key={`c${c.id}`}>
         {row(item, depth, c.name, { active: active === c.id, expandable: !single, expanded: open },
-          <><DbBadge type={c.type} /><span className="truncate" title={c.access.owner ? c.name : `${c.name}, shared by ${c.ownerName}`}>{c.name}</span>{!c.access.owner && <span className="shrink-0 text-xs text-faint">shared</span>}</>,
+          <><DbBadge type={c.type} /><span className="truncate" title={withAbout(c.access.owner ? c.name : `${c.name}, shared by ${c.ownerName}`, c.description)}>{c.name}</span>{!c.access.owner && <span className="shrink-0 text-xs text-faint">shared</span>}<About text={c.description} /></>,
           () => (single ? w.openSchema(c.id, c.schemas[0]) : w.toggleConnection(c.id)), () => w.toggleConnection(c.id))}
         {open && <ul>{c.schemas.map((s) => (
           <li key={s}><button type="button" onClick={() => w.openSchema(c.id, s)} style={{ paddingLeft: depth * 14 + 28 }}

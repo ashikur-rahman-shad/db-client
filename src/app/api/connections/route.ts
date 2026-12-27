@@ -7,7 +7,7 @@ import { checkedInput } from "@/server/save-connection";
 export const POST = route(async (req) => {
   const me = await requireUser();
   const b = await body(req);
-  const cid = insertConnection(me.id, await checkedInput(b));
+  const cid = insertConnection(me.id, await checkedInput(b, me.id));
   // The folder may have been deleted meanwhile; the connection then lands at the top level.
   const folder = Number(b.folderId);
   if (folder && ownsFolder(me.id, folder)) placeConnection(me.id, cid, folder);

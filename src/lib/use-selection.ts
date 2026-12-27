@@ -34,6 +34,8 @@ export function useSelection(ids: string[]) {
   return {
     selected, clear, toggle,
     all: () => setRaw(new Set(ids)),
+    /** Selects these, including ones about to appear. */
+    set: (next: string[]) => setRaw(new Set(next)),
     /** Handles Ctrl/Cmd and Shift clicks. False means a plain click, which clears the selection. */
     click(id: string, e: Keys): boolean {
       const from = ids.indexOf(anchor.current ?? ""), to = ids.indexOf(id);

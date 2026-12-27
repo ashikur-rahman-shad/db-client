@@ -26,3 +26,6 @@ export function moveItems(items: TreeItem[], moving: TreeItem[], target: TreeIte
   const tops = items.filter((i) => moving.some((m) => same(m, i)) && !moving.some((m) => m.kind === "folder" && !same(m, i) && within(items, i.parentId, m.id)));
   return (where === "after" && target ? tops.reverse() : tops).reduce((list, i) => moveItem(list, i, target, where), items);
 }
+
+/** Tooltip text: the name, then the description on its own line. */
+export const withAbout = (name: string, description?: string) => (description ? `${name}\n${description}` : name);

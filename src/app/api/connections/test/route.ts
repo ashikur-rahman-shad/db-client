@@ -4,8 +4,8 @@ import { body, route } from "@/server/http";
 import { testConnection } from "@/server/save-connection";
 
 export const POST = route(async (req) => {
-  await requireUser();
+  const me = await requireUser();
   const b = await body(req);
   const stored = b.id ? (await ownConnection(String(b.id))).password : undefined;
-  return { schemas: await testConnection(b, stored) };
+  return { schemas: await testConnection(b, me.id, stored) };
 });

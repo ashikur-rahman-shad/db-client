@@ -1,5 +1,7 @@
 export type DbType = "postgres" | "mysql" | "mariadb" | "oracle" | "doris";
 
+export const MAX_DESCRIPTION = 500;
+
 export interface User { id: number; name: string; email: string; isAdmin: boolean }
 export interface AdminUser extends User { isSuperadmin: boolean; createdAt: string; groupIds: number[] }
 export interface Group { id: number; name: string; memberIds: number[] }
@@ -9,9 +11,12 @@ export interface Access { owner: boolean; write: boolean; update: boolean }
 export interface ConnectionSummary {
   id: number;
   name: string;
+  description: string;
   type: DbType;
   schemas: string[];
   cacheEnabled: boolean;
+  /** Leaves out the schema tab row. Only used when there is one schema. */
+  hideSchema: boolean;
   ownerName: string;
   access: Access;
 }
@@ -30,10 +35,13 @@ export interface ConnectionParams {
 }
 export interface ConnectionInput extends ConnectionParams {
   name: string;
+  description: string;
   schemas: string[];
   cacheEnabled: boolean;
+  /** Leaves out the schema tab row. Only used when there is one schema. */
+  hideSchema: boolean;
 }
-/** What the owner gets back for editing. The password is never sent to the browser. */
+/** What the owner gets back for editing. The password is only sent when they ask for it, on its own route. */
 export type ConnectionDetails = Omit<ConnectionInput, "password"> & { id: number };
 
 export interface SchemaInfo { name: string; isDefault: boolean }
@@ -47,7 +55,7 @@ export interface Share {
   update: boolean;
 }
 
-export interface Folder { id: number; name: string; parentId: number | null }
+export interface Folder { id: number; name: string; description: string; parentId: number | null }
 export interface TreeItem { kind: "folder" | "connection"; id: number; parentId: number | null }
 export interface Tree { folders: Folder[]; items: TreeItem[]; connections: ConnectionSummary[] }
 

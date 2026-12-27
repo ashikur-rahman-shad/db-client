@@ -39,7 +39,7 @@ const one = async (sql) => Object.values((await db.query(sql)).rows[0] ?? {})[0]
 const call = (p, url, method = "GET", data) => p.evaluate(async ([u, m, d]) => { const r = await fetch(u, { method: m, headers: { "content-type": "application/json" }, body: d && JSON.stringify(d) }); return { status: r.status, body: await r.json() }; }, [url, method, data]);
 const register = async (p, name) => {
   await p.goto(`${URL}/register`);
-  await p.getByLabel("Name").fill(name); await p.getByLabel("Email").fill(`${name.toLowerCase()}@test.dev`); await p.getByLabel("Password").fill("password1");
+  await p.getByLabel("Name").fill(name); await p.getByLabel("Email").fill(`${name.toLowerCase()}@test.dev`); await p.getByLabel(/^Password/).fill("password1");
   await p.getByRole("button", { name: "Create account" }).click();
   await p.getByRole("heading", { name: "Connections" }).waitFor();
 };
@@ -48,7 +48,7 @@ const connect = async (p, { type, name, port, user, database }) => {
   await p.getByLabel("Database type").selectOption(type);
   await p.getByLabel("Name", { exact: true }).fill(name); await p.getByLabel("Host").fill("127.0.0.1"); await p.getByLabel("Port").fill(port);
   if (database) await p.getByLabel("Database", { exact: true }).fill(database);
-  await p.getByLabel("User").fill(user); await p.getByLabel("Password").fill("unused");
+  await p.getByLabel("User").fill(user); await p.getByLabel(/^Password/).fill("unused");
 };
 const a = await newUser(), b = await newUser();
 const cell = (p, row, col, state = "clean") => p.locator(`tr[data-row='["${row}"]'][data-state=${state}] td`).nth(col);
@@ -68,7 +68,7 @@ await step("wrong port shows a clear error", async () => {
 });
 await step("create Postgres connection: auto test, default schema, pick more", async () => {
   await a.getByLabel("Port").fill("55432");
-  await a.getByLabel("Password").focus();
+  await a.getByLabel(/^Password/).focus();
   await a.getByLabel("Name", { exact: true }).focus(); // leaving the details runs the test
   await a.getByRole("checkbox", { name: "public" }).waitFor();
   assert.equal(await a.getByRole("checkbox", { name: "public" }).isChecked(), true);
@@ -120,6 +120,15 @@ await step("one schema opens directly, several unfold", async () => {
   const orders = tables.getByRole("button", { name: /orders/ });
   await orders.waitFor(); assert.match(await orders.innerText(), /250/);
   await orders.click(); await cell(a, 1, 1).waitFor();
+});
+await step("folders are tab levels: folder row, then subfolder, then connections", async () => {
+  const bar = (n) => a.getByRole("tablist", { name: n, exact: true }), names = async (n) => (await bar(n).getByRole("tab").allInnerTexts()).map((t) => t.split("\n").at(-1));
+  assert.deepEqual(await names("Connections"), ["CRM", "Work"]); assert.deepEqual(await names("Folder Work"), ["Staging"]); assert.deepEqual(await names("Folder Staging"), ["Shop"]);
+  const look = await a.evaluate(() => [...document.querySelectorAll("main [role=tablist][aria-label]:has([data-active])")].map((b) => { const t = b.querySelector("[data-active=true]"); return [getComputedStyle(b).backgroundColor, t && getComputedStyle(t).backgroundColor]; }));
+  assert.equal(look.length, 5); look.forEach(([, tab], i) => assert.equal(tab, look[i + 1]?.[0] ?? "rgb(255, 255, 255)")); assert.notEqual(look[0][0], look[1][0]);
+  await shot(a, "tabs");
+  await bar("Connections").getByRole("tab", { name: "CRM" }).click(); await bar("Folder Work").waitFor({ state: "hidden" });
+  await bar("Connections").getByRole("tab", { name: "Work" }).click(); await bar("Folder Staging").getByRole("tab", { name: "Shop", selected: true }).waitFor(); await cell(a, 1, 1).waitFor();
 });
 await step("filters, sort and paging", async () => {
   await a.getByLabel("Filter note").fill("gift"); await a.getByText("1–62 of 62").waitFor();
@@ -211,14 +220,22 @@ await step("admin resets password: old session and password stop working", async
   await a.goto(`${URL}/admin`); await a.getByRole("row", { name: /Bob/ }).getByRole("button").click();
   await a.getByLabel("New password").fill("changed-pw"); await a.getByRole("dialog").getByRole("button", { name: "Reset password" }).click(); await a.getByText("Password reset for Bob").waitFor();
   await b.goto(URL); await b.waitForURL("**/login");
-  await b.getByLabel("Email").fill("bob@test.dev"); await b.getByLabel("Password").fill("password1"); await b.getByRole("button", { name: "Log in" }).click(); await b.getByText("incorrect").waitFor();
-  await b.getByLabel("Password").fill("changed-pw"); await b.getByRole("button", { name: "Log in" }).click(); await b.getByRole("heading", { name: "Connections" }).waitFor();
+  await b.getByLabel("Email").fill("bob@test.dev"); await b.getByLabel(/^Password/).fill("password1"); await b.getByRole("button", { name: "Log in" }).click(); await b.getByText("incorrect").waitFor();
+  await b.getByLabel(/^Password/).fill("changed-pw"); await b.getByRole("button", { name: "Log in" }).click(); await b.getByRole("heading", { name: "Connections" }).waitFor();
 });
 await step("edit connection keeps the saved password; dropped schema closes its tabs", async () => {
-  await a.goto(URL); await tree.getByText("Shop", { exact: true }).hover(); await tree.getByRole("button", { name: "Actions for Shop" }).click(); await a.getByRole("menuitem", { name: "Edit" }).click();
+  await a.goto(URL); await tree.getByText("Shop", { exact: true }).hover(); await tree.getByRole("button", { name: "Actions for Shop" }).click(); await a.getByRole("menuitem", { name: "Edit connection" }).click();
   await a.getByLabel("Name", { exact: true }).fill("Shop 2"); await a.getByRole("button", { name: "Test connection" }).click();
   await a.getByRole("checkbox", { name: "shop", exact: true }).uncheck(); await a.getByRole("button", { name: "Done" }).click();
   await tree.getByText("Shop 2").waitFor(); assert.equal(await a.getByRole("tab", { name: "shop", exact: true }).count(), 0);
+});
+
+await step("rename and edit do not need a connection test", async () => {
+  const t = (await call(a, "/api/tree")).body, id = t.connections.find((c) => c.name === "Shop 2").id;
+  await tree.getByText("Shop 2").click({ button: "right" }); await a.getByRole("menuitem", { name: "Edit name and description" }).click(); await a.getByRole("dialog").getByLabel("Name").fill("Shop 3"); await a.getByRole("button", { name: "Save" }).click(); await tree.getByText("Shop 3").waitFor();
+  let tests = 0; a.on("request", (r) => { if (r.url().endsWith("/connections/test")) tests++; });
+  await a.goto(`${URL}/connections/${id}/edit`); await a.getByText("Saved selection").waitFor(); await a.getByLabel("Name", { exact: true }).fill("Shop 4"); await a.getByRole("button", { name: "Done" }).click(); await tree.getByText("Shop 4").waitFor(); assert.equal(tests, 0);
+  await call(b, `/api/connections/${id}`, "PATCH", { name: "stolen" }).then((r) => assert.equal(r.status, 404));
 });
 await a.emulateMedia({ colorScheme: "dark" });
 await step("MySQL table edit, dark mode", async () => {

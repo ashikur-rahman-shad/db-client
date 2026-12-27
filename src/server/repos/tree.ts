@@ -3,8 +3,8 @@ import { all, get, run, tx } from "../db";
 import { HttpError } from "../errors";
 import { accessible } from "./connections";
 
-type FolderRow = { id: number; name: string; parent_id: number | null; position: number };
-const folders = (userId: number) => all<FolderRow>("SELECT id, name, parent_id, position FROM folders WHERE user_id=?", userId);
+type FolderRow = { id: number; name: string; description: string; parent_id: number | null; position: number };
+const folders = (userId: number) => all<FolderRow>("SELECT id, name, description, parent_id, position FROM folders WHERE user_id=?", userId);
 
 export function readTree(userId: number): Tree {
   const fs = folders(userId);
@@ -17,7 +17,7 @@ export function readTree(userId: number): Tree {
     ...connections.map((c) => ({ kind: "connection" as const, id: c.id, parentId: placed.get(c.id)?.folder_id ?? null, pos: placed.get(c.id)?.position ?? Infinity })),
   ].sort((a, b) => (a.pos === b.pos ? 0 : a.pos - b.pos));
   return {
-    folders: fs.map((f) => ({ id: f.id, name: f.name, parentId: f.parent_id })),
+    folders: fs.map((f) => ({ id: f.id, name: f.name, description: f.description, parentId: f.parent_id })),
     items: items.map(({ pos: _pos, ...i }) => i), connections,
   };
 }
@@ -55,15 +55,15 @@ function own(userId: number, id: number) {
   if (!f) throw new HttpError(404, "Folder not found.");
   return f;
 }
-export function createFolder(userId: number, name: string, parentId: number | null) {
+export function createFolder(userId: number, name: string, parentId: number | null, description = "") {
   if (parentId !== null) own(userId, parentId);
   // Negative positions put new folders on top.
   const min = get<{ p: number | null }>("SELECT min(position) AS p FROM folders WHERE user_id=?", userId)?.p ?? 0;
-  return Number(run("INSERT INTO folders (user_id, parent_id, name, position) VALUES (?,?,?,?)", userId, parentId, name, Math.min(min, 0) - 1).lastInsertRowid);
+  return Number(run("INSERT INTO folders (user_id, parent_id, name, description, position) VALUES (?,?,?,?,?)", userId, parentId, name, description, Math.min(min, 0) - 1).lastInsertRowid);
 }
-export function renameFolder(userId: number, id: number, name: string) {
+export function renameFolder(userId: number, id: number, name: string, description?: string) {
   own(userId, id);
-  run("UPDATE folders SET name=? WHERE id=?", name, id);
+  run("UPDATE folders SET name=?, description=COALESCE(?, description) WHERE id=?", name, description ?? null, id);
 }
 /** The folder's contents move up to its parent. The caller owns the transaction. */
 function dissolve(userId: number, id: number) {

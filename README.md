@@ -16,6 +16,9 @@ npm run build && npm start       # production
 
 Open http://localhost:3000 and log in as the superadmin from `.env`. Everyone else registers as a normal
 user. The app applies `.env` at every start, so to change the superadmin password, edit it and restart.
+
+All users together open at most 5 connections to one database server; extra requests wait their turn. Set
+`DB_MAX_CONNECTIONS` in `.env` to change that.
 Changing the email makes a new superadmin; the old account stays an admin until you untick it. If the
 variables are not set, the first account to register becomes the admin.
 

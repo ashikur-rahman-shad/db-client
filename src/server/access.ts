@@ -16,7 +16,7 @@ export async function openConnection(rawId: string): Promise<Opened> {
   const [summary] = accessible(user.id, cid);
   const row = summary && findConnection(cid);
   if (!row) throw new HttpError(404, "This connection does not exist or is no longer shared with you.");
-  return { userId: user.id, summary, row, driver: getDriver(cid, row.version, () => rowParams(row)) };
+  return { userId: user.id, summary, row, driver: getDriver(rowParams(row), user.id) };
 }
 
 export async function ownConnection(rawId: string): Promise<ConnectionRow> {

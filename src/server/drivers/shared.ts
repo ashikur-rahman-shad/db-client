@@ -1,4 +1,4 @@
-import type { Category, Cell, Column, Edit, Filter, TableAction, TableActionResult, TableSchema, Values } from "@/lib/types";
+import type { Category, Cell, Column, Edit, Filter, TableAction, TableActionResult, TableInfo, TableSchema, Values } from "@/lib/types";
 import { DriverError } from "./types";
 
 /** Collects SQL text and bind values; `mark` renders the nth placeholder. */
@@ -160,13 +160,23 @@ export function pickRowKey(columns: Column[], primaryKey: string[], uniques: str
   return uniques.find((u) => u.length && u.every((n) => columns.some((c) => c.name === n && !c.nullable))) ?? [];
 }
 
-/** Runs tasks with limited concurrency, skipping the rest once the time budget is spent. */
-export async function budgeted<T>(items: T[], limit: number, ms: number, fn: (t: T) => Promise<void>) {
-  const end = Date.now() + ms;
-  const queue = [...items];
-  await Promise.all(Array.from({ length: limit }, async () => {
-    while (queue.length && Date.now() < end) await fn(queue.shift()!).catch(() => {});
-  }));
+/**
+ * Replaces estimates with exact counts, many tables per statement to save round trips.
+ * Stops when the time budget is spent. `run` gives the counts in order, or null if it took too long.
+ */
+export async function fillCounts(tables: TableInfo[], from: (table: string) => string, run: (sql: string, count: number) => Promise<number[] | null>, budget = 5_000) {
+  const end = Date.now() + budget;
+  const known = tables.filter((t) => t.rows !== null);
+  const queue: TableInfo[][] = [];
+  for (let i = 0; i < known.length; i += 40) queue.push(known.slice(i, i + 40));
+  queue.push(...tables.filter((t) => t.rows === null).map((t) => [t])); // never analyzed, may be huge
+  while (queue.length && Date.now() < end) {
+    const group = queue.shift()!;
+    const sql = group.map((t, i) => `SELECT ${i} AS i, COUNT(*) AS n FROM ${from(t.name)}`).join(" UNION ALL ");
+    const counts = await run(sql, group.length).catch(() => null);
+    if (counts) group.forEach((t, i) => { t.rows = counts[i]; t.estimated = false; });
+    else if (group.length > 1) queue.push(...group.map((t) => [t])); // one bad table should not spoil the rest
+  }
 }
 
 export function categorize(type: string): Category {
@@ -213,3 +223,9 @@ export async function actOnTables(
   }
   return tables.map((table) => ({ table, error: errors.get(table) ?? null }));
 }
+
+/** Server full: Postgres 53300, MySQL 1040/1203/1226, Oracle listener and session limits. */
+export const isFull = (e: unknown) => {
+  const { code, message } = e as { code?: string; message?: string };
+  return code === "53300" || /^ER_(CON_COUNT_ERROR|TOO_MANY_USER_CONNECTIONS|USER_LIMIT_REACHED)$/.test(code ?? "") || /ORA-(00018|00020|12516|12519|12520|02391)/.test(message ?? "");
+};

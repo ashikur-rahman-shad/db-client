@@ -1,12 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import mysql from "mysql2/promise";
 import type { FieldPacket, ResultSetHeader } from "mysql2";
 import {
-  CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
+  CONNECT_TIMEOUT, COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, IDLE_TIMEOUT, MAX_CONNECTIONS, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
   type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
-  Params, actOnTables, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
+  Params, actOnTables, applyCheckEnums, categorize, checkDate, checkNumber, column, eachEdit, editSql, fillCounts, pickRowKey, whereFilters, type Dialect,
 } from "./shared";
 
 const quote = (n: string) => `\`${n.replace(/`/g, "``")}\``;
@@ -38,13 +39,14 @@ export class MySqlDriver implements DbDriver {
   private ready = new WeakSet<object>();
   private defaultDb: string;
 
-  constructor(c: ConnectionParams) {
+  constructor(private params: ConnectionParams) {
+    const c = params;
     this.doris = c.type === "doris";
     this.defaultDb = c.database;
     this.pool = mysql.createPool({
       host: c.host, port: c.port, user: c.username, password: c.password, database: c.database || undefined,
       ssl: c.ssl === "off" ? undefined : { rejectUnauthorized: c.ssl === "verify" },
-      connectionLimit: 5, maxIdle: 2, idleTimeout: 60_000, connectTimeout: CONNECT_TIMEOUT, charset: "utf8mb4",
+      connectionLimit: MAX_CONNECTIONS, maxIdle: 1, idleTimeout: IDLE_TIMEOUT, connectTimeout: CONNECT_TIMEOUT, charset: "utf8mb4",
       typeCast: typeCast(this.doris) as never,
     });
     const text = this.doris ? "STRING" : "CHAR";
@@ -65,25 +67,48 @@ export class MySqlDriver implements DbDriver {
 
   close() { return this.pool.end(); }
 
-  private async withConn<T>(fn: (c: mysql.PoolConnection) => Promise<T>): Promise<T> {
+  private held = new AsyncLocalStorage<mysql.PoolConnection>();
+  private broken = new WeakSet<mysql.PoolConnection>();
+
+  async session<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.held.getStore()) return fn();
     const c = await this.pool.getConnection();
-    let ok = false;
     try {
-      if (!this.ready.has(c.connection)) {
-        // Backslash escaping must be on, because values are escaped that way.
-        if (!this.doris) await c.query("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
-        this.ready.add(c.connection);
-      }
-      const r = await fn(c);
-      ok = true;
-      return r;
+      if (!this.ready.has(c.connection)) await this.prepare(c);
+      return await this.held.run(c, fn);
     } finally {
-      if (ok) c.release(); else c.destroy();
+      if (this.broken.has(c)) c.destroy(); else c.release();
     }
+  }
+  private async prepare(c: mysql.PoolConnection) {
+    // Backslash escaping must be on, because values are escaped that way.
+    if (!this.doris) await c.query("SET SESSION sql_mode = REPLACE(@@SESSION.sql_mode, 'NO_BACKSLASH_ESCAPES', '')").catch((e) => { this.broken.add(c); throw e; });
+    // Stops long statements on the server too, not only on our side.
+    const s = STATEMENT_TIMEOUT / 1000;
+    await c.query(this.doris ? `SET query_timeout = ${s}` : this.params.type === "mariadb" ? `SET SESSION max_statement_time = ${s}` : `SET SESSION max_execution_time = ${s * 1000}`).catch(() => {});
+    this.ready.add(c.connection);
+  }
+  private withConn<T>(fn: (c: mysql.PoolConnection) => Promise<T>): Promise<T> {
+    return this.session(async () => {
+      const c = this.held.getStore()!;
+      try {
+        return await fn(c);
+      } catch (e) {
+        // A rejected statement leaves the connection usable; a timeout or lost link does not.
+        const { fatal, errno, code } = e as { fatal?: boolean; errno?: number; code?: string };
+        if (fatal || code === "PROTOCOL_SEQUENCE_TIMEOUT" || (!errno && !(e instanceof DriverError))) this.broken.add(c);
+        throw e;
+      }
+    });
+  }
+  private get free() { return (this.pool.pool as unknown as { _freeConnections: { length: number }; _allConnections: { length: number } }); }
+  stats() { return { open: this.free._allConnections.length, idle: this.free._freeConnections.length }; }
+  async trim() {
+    for (let n = this.stats().idle; n > 0 && this.stats().idle > 0; n--) (await this.pool.getConnection()).destroy();
   }
 
   private q<T = Record<string, string | null>>(sql: string, values: unknown[] = []) {
-    return this.withConn(async (c) => (await c.query({ sql, timeout: STATEMENT_TIMEOUT }, values))[0] as T[]);
+    return this.withConn(async (c) => (await c.query({ sql, timeout: STATEMENT_TIMEOUT + 5_000 }, values))[0] as T[]);
   }
 
   async listSchemas() {
@@ -101,21 +126,23 @@ export class MySqlDriver implements DbDriver {
       name: r.name, kind: /VIEW/i.test(r.type) ? "view" : "table", rows: r.n === null ? null : Number(r.n), estimated: true,
     }));
     const todo = out.filter((t) => t.kind === "table" && (t.rows === null || t.rows < EXACT_COUNT_LIMIT));
-    await budgeted(todo, 3, 8_000, async (t) => {
-      const n = await this.count(`SELECT count(*) AS n FROM ${quote(schema)}.${quote(t.name)}`, [], 2_000);
-      if (n !== null) { t.rows = n; t.estimated = false; }
-    });
+    await fillCounts(todo, (t) => `${quote(schema)}.${quote(t)}`, (sql, n) => this.counts(sql, [], 3_000, n));
     return out;
   }
 
-  private async count(sql: string, values: unknown[], ms: number) {
+  private async counts(sql: string, values: unknown[], ms: number, size = 1): Promise<number[] | null> {
+    const s = ms / 1000;
+    // The server enforces the limit, which keeps the connection usable afterwards.
+    const limited = this.doris ? sql.replace("SELECT", `SELECT /*+ SET_VAR(query_timeout = ${s}) */`)
+      : this.params.type === "mariadb" ? `SET STATEMENT max_statement_time = ${s} FOR ${sql}` : sql.replace("SELECT", `SELECT /*+ MAX_EXECUTION_TIME(${ms}) */`);
     try {
-      return await this.withConn(async (c) => {
-        const [rows] = await c.query({ sql, timeout: ms }, values);
-        return Number((rows as { n: string }[])[0].n);
-      });
+      const rows = await this.withConn(async (c) => (await c.query({ sql: limited, timeout: ms + 2_000 }, values))[0] as { i: string; n: string }[]);
+      const out = new Array<number>(size).fill(0);
+      for (const r of rows) out[Number(r.i)] = Number(r.n);
+      return out;
     } catch (e) {
-      if ((e as { code?: string }).code === "PROTOCOL_SEQUENCE_TIMEOUT") return null;
+      const { code, errno, message } = e as { code?: string; errno?: number; message: string };
+      if (code === "PROTOCOL_SEQUENCE_TIMEOUT" || errno === 3024 || errno === 1969 || (this.doris && /timeout/i.test(message))) return null;
       throw e;
     }
   }
@@ -123,24 +150,22 @@ export class MySqlDriver implements DbDriver {
   async describeTable(schema: string, table: string): Promise<TableSchema> {
     const optional = <T>(p: Promise<T[]>) => p.catch(() => [] as T[]); // views missing on some servers
     const at = [schema, table];
-    const [info, cols, idx, fks, checks] = await Promise.all([
-      this.q<{ type: string }>("SELECT table_type AS type FROM information_schema.tables WHERE table_schema = ? AND table_name = ?", at),
-      this.q<{ name: string; type: string; nullable: string; def: string | null; extra: string | null; comment: string | null; ckey: string | null }>(
+    const info = await this.q<{ type: string }>("SELECT table_type AS type FROM information_schema.tables WHERE table_schema = ? AND table_name = ?", at);
+    const cols = await this.q<{ name: string; type: string; nullable: string; def: string | null; extra: string | null; comment: string | null; ckey: string | null }>(
         `SELECT column_name AS name, column_type AS type, is_nullable AS nullable, column_default AS def, extra AS extra,
            column_comment AS comment, column_key AS ckey
-         FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position`, at),
-      optional(this.q<{ name: string; col: string | null; nonuniq: string; type: string }>(
+         FROM information_schema.columns WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position`, at);
+    const idx = await optional(this.q<{ name: string; col: string | null; nonuniq: string; type: string }>(
         `SELECT index_name AS name, column_name AS col, non_unique AS nonuniq, index_type AS type
-         FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index`, at)),
-      optional(this.q<{ name: string; col: string; rs: string; rt: string; rc: string }>(
+         FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index`, at));
+    const fks = await optional(this.q<{ name: string; col: string; rs: string; rt: string; rc: string }>(
         `SELECT constraint_name AS name, column_name AS col, referenced_table_schema AS rs, referenced_table_name AS rt, referenced_column_name AS rc
          FROM information_schema.key_column_usage
-         WHERE table_schema = ? AND table_name = ? AND referenced_table_name IS NOT NULL ORDER BY constraint_name, ordinal_position`, at)),
-      this.doris ? [] : optional(this.q<{ name: string; def: string }>(
+         WHERE table_schema = ? AND table_name = ? AND referenced_table_name IS NOT NULL ORDER BY constraint_name, ordinal_position`, at));
+    const checks = this.doris ? [] : await optional(this.q<{ name: string; def: string }>(
         `SELECT c.constraint_name AS name, c.check_clause AS def FROM information_schema.check_constraints c
          JOIN information_schema.table_constraints t ON t.constraint_schema = c.constraint_schema AND t.constraint_name = c.constraint_name
-         WHERE t.constraint_type = 'CHECK' AND t.table_schema = ? AND t.table_name = ?`, at)),
-    ]);
+         WHERE t.constraint_type = 'CHECK' AND t.table_schema = ? AND t.table_name = ?`, at));
     if (!info.length || !cols.length) throw new DriverError(`Table "${table}" does not exist in "${schema}".`);
 
     const columns: Column[] = cols.map((c) => {
@@ -191,48 +216,66 @@ export class MySqlDriver implements DbDriver {
       (order.length ? ` ORDER BY ${order.join(", ")}` : "") +
       ` LIMIT ${req.pageSize + 1} OFFSET ${req.page * req.pageSize}`;
     const rows = await this.withConn(async (c) =>
-      (await c.query({ sql, rowsAsArray: true, timeout: STATEMENT_TIMEOUT }, p.values))[0] as unknown as Cell[][]);
+      (await c.query({ sql, rowsAsArray: true, timeout: STATEMENT_TIMEOUT + 5_000 }, p.values))[0] as unknown as Cell[][]);
     return { columns: meta.columns.map((c) => c.name), rows: rows.slice(0, req.pageSize), hasMore: rows.length > req.pageSize };
   }
 
   countRows(schema: string, table: string, meta: TableSchema, filters: Filter[]) {
     const p = this.dialect.params();
     const where = whereFilters(this.dialect, p, meta.columns, filters);
-    return this.count(`SELECT count(*) AS n FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT);
+    return this.counts(`SELECT 0 AS i, count(*) AS n FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT).then((n) => n && n[0]);
   }
 
   applyEdits(schema: string, table: string, meta: TableSchema, edits: Edit[]) {
     const target = `${quote(schema)}.${quote(table)}`;
     if (this.doris && meta.editBlocked && edits.some((e) => e.type !== "insert")) throw new DriverError(meta.editBlocked);
     return this.withConn(async (c) => {
-      if (!this.doris) await c.beginTransaction();
-      await eachEdit(edits, async (e) => {
-        const { sql, values } = editSql(this.dialect, target, meta.columns, meta.rowKey, e);
-        const [r] = await c.query({ sql, timeout: STATEMENT_TIMEOUT }, values);
-        return this.doris ? null : (r as ResultSetHeader).affectedRows;
-      });
-      if (!this.doris) await c.commit();
-    }); // on error the connection is destroyed, which rolls back
+      try {
+        if (!this.doris) await c.beginTransaction();
+        await eachEdit(edits, async (e) => {
+          const { sql, values } = editSql(this.dialect, target, meta.columns, meta.rowKey, e);
+          const [r] = await c.query({ sql, timeout: STATEMENT_TIMEOUT + 5_000 }, values);
+          return this.doris ? null : (r as ResultSetHeader).affectedRows;
+        });
+        if (!this.doris) await c.commit();
+      } catch (e) {
+        // If the rollback fails, dropping the connection rolls back.
+        if (!this.doris) await c.rollback().catch(() => this.broken.add(c));
+        throw e;
+      }
+    });
   }
 
   tableAction(schema: string, action: TableAction, tables: string[], columns: string[]) {
     return actOnTables(schema, action, tables, columns, quote, (t) => this.describeTable(schema, t), (sql) => this.q(sql));
   }
 
-  async runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult> {
-    const c = await this.pool.getConnection();
-    try {
-      await c.query(`USE ${quote(schema)}`);
-      await c.query(`SET SESSION sql_select_limit = ${opts.maxRows + 1}`);
-      if (opts.readOnly && !this.doris) await c.query("START TRANSACTION READ ONLY");
-      const [r, fields] = await c.query({ sql, rowsAsArray: true, timeout: STATEMENT_TIMEOUT });
-      if (Array.isArray(r)) {
-        return { columns: (fields as FieldPacket[]).map((f) => f.name), rows: r as unknown as Cell[][], affected: null };
+  runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult> {
+    return this.withConn(async (c) => {
+      try {
+        await c.query(`USE ${quote(schema)}`);
+        await c.query(`SET SESSION sql_select_limit = ${opts.maxRows + 1}`);
+        if (opts.readOnly && !this.doris) await c.query("START TRANSACTION READ ONLY");
+        const [r, fields] = await c.query({ sql, rowsAsArray: true, timeout: STATEMENT_TIMEOUT + 5_000 });
+        if (Array.isArray(r)) {
+          return { columns: (fields as FieldPacket[]).map((f) => f.name), rows: r as unknown as Cell[][], affected: null };
+        }
+        return { columns: [], rows: [], affected: (r as ResultSetHeader).affectedRows };
+      } catch (e) {
+        if (!(e as { errno?: number }).errno) this.broken.add(c);
+        throw e;
+      } finally {
+        await this.resetSession(c);
       }
-      return { columns: [], rows: [], affected: (r as ResultSetHeader).affectedRows };
-    } finally {
-      c.destroy(); // drops USE, limits, session variables and any open transaction
-    }
+    });
+  }
+
+  /** Clears USE, limits, variables, temporary tables and open transactions, but keeps the connection. */
+  private async resetSession(c: mysql.PoolConnection) {
+    this.ready.delete(c.connection);
+    if (this.doris || this.broken.has(c)) return void this.broken.add(c);
+    const { username: user, password, database } = this.params;
+    await c.changeUser({ user, password, database: database || undefined }).catch(() => this.broken.add(c));
   }
 }
 

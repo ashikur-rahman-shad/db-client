@@ -1,11 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import oracledb from "oracledb";
 import {
-  COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, STATEMENT_TIMEOUT,
+  COUNT_TIMEOUT, DriverError, EXACT_COUNT_LIMIT, IDLE_TIMEOUT, MAX_CONNECTIONS, STATEMENT_TIMEOUT,
   type Cell, type Column, type ConnectionParams, type DbDriver, type Edit, type Filter, type QueryOptions,
   type RawResult, type RowsRequest, type TableAction, type TableInfo, type TableSchema,
 } from "./types";
 import {
-  Params, actOnTables, applyCheckEnums, budgeted, categorize, checkDate, checkNumber, column, eachEdit, editSql, pickRowKey, whereFilters, type Dialect,
+  Params, actOnTables, applyCheckEnums, categorize, checkDate, checkNumber, column, eachEdit, editSql, fillCounts, pickRowKey, whereFilters, type Dialect,
 } from "./shared";
 
 const quote = (n: string) => {
@@ -89,7 +90,7 @@ export class OracleDriver implements DbDriver {
     const target = oracleMode === "sid" ? `(CONNECT_DATA=(SID=${database}))` : `(CONNECT_DATA=(SERVICE_NAME=${database}))`;
     if (/[()=\s]/.test(host + database)) throw new DriverError("Host and service name cannot contain spaces, brackets or '='.");
     this.pool ??= oracledb.createPool({
-      user: username, password, poolMin: 0, poolMax: 5, poolIncrement: 1, poolTimeout: 60, queueTimeout: 15_000,
+      user: username, password, poolMin: 0, poolMax: MAX_CONNECTIONS, poolIncrement: 1, poolTimeout: IDLE_TIMEOUT / 1000, queueTimeout: 15_000,
       connectString: `(DESCRIPTION=(CONNECT_TIMEOUT=10)(TRANSPORT_CONNECT_TIMEOUT=10)(ADDRESS=(PROTOCOL=TCP)(HOST=${host})(PORT=${port}))${target})`,
     });
     this.pool.catch(() => { this.pool = null; });
@@ -98,18 +99,35 @@ export class OracleDriver implements DbDriver {
 
   async close() { await (await this.pool)?.close(5); }
 
-  private async withConn<T>(fn: (c: oracledb.Connection) => Promise<T>, timeout = STATEMENT_TIMEOUT, dropAfter = false): Promise<T> {
-    const c = await (await this.getPool()).getConnection();
-    let ok = false;
+  private held = new AsyncLocalStorage<oracledb.Connection>();
+  private broken = new WeakSet<oracledb.Connection>();
+  private last: oracledb.Pool | null = null;
+
+  async session<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.held.getStore()) return fn();
+    this.last = await this.getPool();
+    const c = await this.last.getConnection();
     try {
-      c.callTimeout = timeout;
-      const r = await fn(c);
-      ok = true;
-      return r;
+      return await this.held.run(c, fn);
     } finally {
-      await c.rollback().catch(() => { ok = false; });
-      await c.close({ drop: !ok || dropAfter }).catch(() => {});
+      await c.close({ drop: this.broken.has(c) }).catch(() => {});
     }
+  }
+  private withConn<T>(fn: (c: oracledb.Connection) => Promise<T>, timeout = STATEMENT_TIMEOUT, dropAfter = false): Promise<T> {
+    return this.session(async () => {
+      const c = this.held.getStore()!;
+      try {
+        c.callTimeout = timeout;
+        return await fn(c);
+      } finally {
+        if (dropAfter) this.broken.add(c);
+        await c.rollback().catch(() => this.broken.add(c));
+      }
+    });
+  }
+  stats() { return { open: this.last?.connectionsOpen ?? 0, idle: this.last ? this.last.connectionsOpen - this.last.connectionsInUse : 0 }; }
+  async trim() {
+    for (let n = this.stats().idle; n > 0 && this.stats().idle > 0; n--) await (await this.last!.getConnection()).close({ drop: true });
   }
 
   private q<T>(sql: string, binds: unknown[] = []) {
@@ -134,16 +152,16 @@ export class OracleDriver implements DbDriver {
          WHERE owner = :1 AND nested = 'NO' AND secondary = 'N' AND table_name NOT LIKE 'BIN$%'
        UNION ALL SELECT view_name, 'view', NULL FROM all_views WHERE owner = :2 ORDER BY 1`, [schema, schema]);
     const out: TableInfo[] = rows.map((r) => ({ name: r.NAME, kind: r.KIND as "table" | "view", rows: r.N === null ? null : Number(r.N), estimated: true }));
-    await budgeted(out.filter((t) => t.kind === "table" && (t.rows === null || t.rows < EXACT_COUNT_LIMIT)), 3, 8_000, async (t) => {
-      const n = await this.count(`SELECT COUNT(*) FROM ${quote(schema)}.${quote(t.name)}`, [], 2_000);
-      if (n !== null) { t.rows = n; t.estimated = false; }
-    });
+    await fillCounts(out.filter((t) => t.kind === "table" && (t.rows === null || t.rows < EXACT_COUNT_LIMIT)), (t) => `${quote(schema)}.${quote(t)}`, (sql, n) => this.counts(sql, [], 3_000, n));
     return out;
   }
 
-  private async count(sql: string, binds: unknown[], ms: number) {
+  private async counts(sql: string, binds: unknown[], ms: number, size = 1): Promise<number[] | null> {
     try {
-      return await this.withConn(async (c) => Number(((await c.execute(sql, binds as oracledb.BindParameters, { outFormat: oracledb.OUT_FORMAT_ARRAY })).rows as unknown[][])[0][0]), ms);
+      const rows = await this.withConn(async (c) => (await c.execute(sql, binds as oracledb.BindParameters, { outFormat: oracledb.OUT_FORMAT_ARRAY })).rows as unknown[][], ms);
+      const out = new Array<number>(size).fill(0);
+      for (const [i, n] of rows) out[Number(i)] = Number(n);
+      return out;
     } catch (e) {
       if (/DPI-1067|NJS-123|ORA-03136|ORA-01013/.test((e as Error).message)) return null; // call timeout
       throw e;
@@ -152,26 +170,24 @@ export class OracleDriver implements DbDriver {
 
   async describeTable(schema: string, table: string): Promise<TableSchema> {
     const at = [schema, table];
-    const [cols, cons, idx, views] = await Promise.all([
-      this.q<{ NAME: string; TYPE: string; LEN: string; CHARS: string; PREC: string | null; SCALE: string | null; NULLABLE: string; DEF: string | null; VIRT: string; IDENT: string; CMT: string | null }>(
+    const cols = await this.q<{ NAME: string; TYPE: string; LEN: string; CHARS: string; PREC: string | null; SCALE: string | null; NULLABLE: string; DEF: string | null; VIRT: string; IDENT: string; CMT: string | null }>(
         `SELECT c.column_name AS name, c.data_type AS type, c.data_length AS len, c.char_length AS chars, c.data_precision AS prec, c.data_scale AS scale,
            c.nullable AS nullable, c.data_default AS def, c.virtual_column AS virt, c.identity_column AS ident, m.comments AS cmt
          FROM all_tab_cols c LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name
-         WHERE c.owner = :1 AND c.table_name = :2 AND c.hidden_column = 'NO' ORDER BY c.column_id`, at),
-      this.q<{ NAME: string; TYPE: string; COND: string | null; COL: string | null; RS: string | null; RT: string | null; RC: string | null }>(
+         WHERE c.owner = :1 AND c.table_name = :2 AND c.hidden_column = 'NO' ORDER BY c.column_id`, at);
+    const cons = await this.q<{ NAME: string; TYPE: string; COND: string | null; COL: string | null; RS: string | null; RT: string | null; RC: string | null }>(
         `SELECT k.constraint_name AS name, k.constraint_type AS type, k.search_condition AS cond, kc.column_name AS col,
            r.owner AS rs, r.table_name AS rt, rc.column_name AS rc
          FROM all_constraints k
          LEFT JOIN all_cons_columns kc ON kc.owner = k.owner AND kc.constraint_name = k.constraint_name
          LEFT JOIN all_constraints r ON r.owner = k.r_owner AND r.constraint_name = k.r_constraint_name
          LEFT JOIN all_cons_columns rc ON rc.owner = r.owner AND rc.constraint_name = r.constraint_name AND rc.position = kc.position
-         WHERE k.owner = :1 AND k.table_name = :2 AND k.constraint_type IN ('P','U','R','C') ORDER BY k.constraint_type, k.constraint_name, kc.position`, at),
-      this.q<{ NAME: string; UNIQ: string; TYPE: string; COL: string }>(
+         WHERE k.owner = :1 AND k.table_name = :2 AND k.constraint_type IN ('P','U','R','C') ORDER BY k.constraint_type, k.constraint_name, kc.position`, at);
+    const idx = await this.q<{ NAME: string; UNIQ: string; TYPE: string; COL: string }>(
         `SELECT i.index_name AS name, i.uniqueness AS uniq, i.index_type AS type, c.column_name AS col
          FROM all_indexes i JOIN all_ind_columns c ON c.index_owner = i.owner AND c.index_name = i.index_name
-         WHERE i.table_owner = :1 AND i.table_name = :2 ORDER BY i.index_name, c.column_position`, at),
-      this.q("SELECT 1 AS x FROM all_views WHERE owner = :1 AND view_name = :2", at),
-    ]);
+         WHERE i.table_owner = :1 AND i.table_name = :2 ORDER BY i.index_name, c.column_position`, at);
+    const views = await this.q("SELECT 1 AS x FROM all_views WHERE owner = :1 AND view_name = :2", at);
     if (!cols.length) throw new DriverError(`Table "${table}" does not exist in "${schema}".`);
     const columns: Column[] = cols.map((c) => {
       const type = /CHAR/.test(c.TYPE) ? `${c.TYPE}(${c.CHARS})` : c.TYPE === "RAW" ? `RAW(${c.LEN})`
@@ -224,7 +240,7 @@ export class OracleDriver implements DbDriver {
   countRows(schema: string, table: string, meta: TableSchema, filters: Filter[]) {
     const p = oracleDialect.params();
     const where = whereFilters(oracleDialect, p, meta.columns, filters);
-    return this.count(`SELECT COUNT(*) FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT);
+    return this.counts(`SELECT 0, COUNT(*) FROM ${quote(schema)}.${quote(table)}${where}`, p.values, COUNT_TIMEOUT).then((n) => n && n[0]);
   }
 
   applyEdits(schema: string, table: string, meta: TableSchema, edits: Edit[]) {

@@ -3,7 +3,7 @@ import type {
 } from "@/lib/types";
 
 export interface RawResult { columns: string[]; rows: Cell[][]; affected: number | null }
-export interface QueryOptions { readOnly: boolean; maxRows: number }
+export interface QueryOptions { readOnly: boolean; maxRows: number; /** Leaves the queue if the user goes away. */ signal?: AbortSignal }
 
 export interface DbDriver {
   /** Schemas this account can actually use. Also serves as the connection test. */
@@ -17,6 +17,11 @@ export interface DbDriver {
   /** Drops, empties or alters tables. Never cascades. Reports success per table. */
   tableAction(schema: string, action: TableAction, tables: string[], columns: string[]): Promise<TableActionResult[]>;
   runQuery(schema: string, sql: string, opts: QueryOptions): Promise<RawResult>;
+  /** Runs `fn` with one database connection that every call inside it uses. */
+  session<T>(fn: () => Promise<T>): Promise<T>;
+  stats(): { open: number; idle: number };
+  /** Closes idle connections. */
+  trim(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -26,6 +31,9 @@ export class DriverError extends Error {
 }
 
 export const CONNECT_TIMEOUT = 10_000;
+/** Most connections this app opens to one database server, across all users. */
+export const MAX_CONNECTIONS = Math.min(Math.max(Math.trunc(Number(process.env.DB_MAX_CONNECTIONS)) || 5, 1), 100);
+export const IDLE_TIMEOUT = 10_000;
 export const STATEMENT_TIMEOUT = 120_000;
 export const COUNT_TIMEOUT = 8_000;
 /** Tables estimated below this are counted exactly in the table list. */

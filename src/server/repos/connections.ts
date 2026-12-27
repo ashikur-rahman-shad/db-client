@@ -3,8 +3,8 @@ import { all, get, run, tx } from "../db";
 import { HttpError } from "../errors";
 
 export interface ConnectionRow {
-  id: number; owner_id: number; name: string; type: DbType; host: string; port: number; username: string; password: string;
-  database: string; oracle_mode: "service" | "sid"; ssl: "off" | "on" | "verify"; schemas: string; cache_enabled: number; version: number;
+  id: number; owner_id: number; name: string; description: string; type: DbType; host: string; port: number; username: string; password: string;
+  database: string; oracle_mode: "service" | "sid"; ssl: "off" | "on" | "verify"; schemas: string; cache_enabled: number; hide_schema: number; version: number;
 }
 export const rowParams = (r: ConnectionRow): ConnectionParams => ({
   type: r.type, host: r.host, port: r.port, username: r.username, password: r.password, database: r.database, oracleMode: r.oracle_mode, ssl: r.ssl,
@@ -13,21 +13,29 @@ export const findConnection = (id: number) => get<ConnectionRow>("SELECT * FROM 
 
 export function details(r: ConnectionRow): ConnectionDetails {
   const { password: _hidden, ...params } = rowParams(r);
-  return { ...params, id: r.id, name: r.name, schemas: JSON.parse(r.schemas), cacheEnabled: !!r.cache_enabled };
+  return { ...params, id: r.id, name: r.name, description: r.description, schemas: JSON.parse(r.schemas), cacheEnabled: !!r.cache_enabled, hideSchema: !!r.hide_schema };
 }
 
 export function insertConnection(ownerId: number, c: ConnectionInput) {
   return Number(run(
-    `INSERT INTO connections (owner_id,name,type,host,port,username,password,database,oracle_mode,ssl,schemas,cache_enabled) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    ownerId, c.name, c.type, c.host, c.port, c.username, c.password, c.database, c.oracleMode, c.ssl, JSON.stringify(c.schemas), c.cacheEnabled ? 1 : 0).lastInsertRowid);
+    `INSERT INTO connections (owner_id,name,description,type,host,port,username,password,database,oracle_mode,ssl,schemas,cache_enabled,hide_schema) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ownerId, c.name, c.description, c.type, c.host, c.port, c.username, c.password, c.database, c.oracleMode, c.ssl, JSON.stringify(c.schemas), c.cacheEnabled ? 1 : 0, c.hideSchema ? 1 : 0).lastInsertRowid);
 }
 export function updateConnection(id: number, c: ConnectionInput) {
   tx(() => {
-    run(`UPDATE connections SET name=?,type=?,host=?,port=?,username=?,password=?,database=?,oracle_mode=?,ssl=?,schemas=?,cache_enabled=?,version=version+1 WHERE id=?`,
-      c.name, c.type, c.host, c.port, c.username, c.password, c.database, c.oracleMode, c.ssl, JSON.stringify(c.schemas), c.cacheEnabled ? 1 : 0, id);
+    run(`UPDATE connections SET name=?,description=?,type=?,host=?,port=?,username=?,password=?,database=?,oracle_mode=?,ssl=?,schemas=?,cache_enabled=?,hide_schema=?,version=version+1 WHERE id=?`,
+      c.name, c.description, c.type, c.host, c.port, c.username, c.password, c.database, c.oracleMode, c.ssl, JSON.stringify(c.schemas), c.cacheEnabled ? 1 : 0, c.hideSchema ? 1 : 0, id);
     run("DELETE FROM metadata_cache WHERE connection_id=?", id);
   });
 }
+/** Changes that do not affect how we connect. Open connections and the cache stay valid. */
+export function updateSettings(id: number, c: Pick<ConnectionInput, "name" | "description" | "schemas" | "cacheEnabled" | "hideSchema">) {
+  run("UPDATE connections SET name=?, description=?, schemas=?, cache_enabled=?, hide_schema=? WHERE id=?",
+    c.name, c.description, JSON.stringify(c.schemas), c.cacheEnabled ? 1 : 0, c.hideSchema ? 1 : 0, id);
+  if (!c.cacheEnabled) run("DELETE FROM metadata_cache WHERE connection_id=?", id);
+}
+export const renameConnection = (id: number, name: string, description?: string) =>
+  run("UPDATE connections SET name=?, description=COALESCE(?, description) WHERE id=?", name, description ?? null, id);
 export const deleteConnection = (id: number) => run("DELETE FROM connections WHERE id=?", id);
 
 /** Every connection the user owns or was given, with direct and group permissions added together. */
@@ -40,7 +48,7 @@ export function accessible(userId: number, onlyId?: number): ConnectionSummary[]
     .map((r) => {
       const owner = r.owner_id === userId;
       return {
-        id: r.id, name: r.name, type: r.type, schemas: JSON.parse(r.schemas), cacheEnabled: !!r.cache_enabled, ownerName: r.owner_name,
+        id: r.id, name: r.name, description: r.description, type: r.type, schemas: JSON.parse(r.schemas), cacheEnabled: !!r.cache_enabled, hideSchema: !!r.hide_schema, ownerName: r.owner_name,
         access: { owner, write: owner || !!r.w, update: owner || !!r.u },
       };
     });

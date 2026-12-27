@@ -25,7 +25,23 @@ src/
 
 Browser -> `/api/...` -> `requireUser` -> `access.ts` -> metadata cache or driver -> database.
 
-Driver pools live in memory, keyed by connection id and version, and close after 10 idle minutes.
+## Sharing database connections
+
+Database servers allow a limited number of connections and other apps use them too, so the number this app
+opens does not grow with its users. See `server/drivers/index.ts` and `gate.ts`.
+
+- **One pool per login.** Saved connections with the same host, port, database, user and password share it.
+- **One line per server.** At most `DB_MAX_CONNECTIONS` (default 5) are open to one host and port. Extra
+  requests wait: the user with the fewest running requests goes first. Queries and counts leave one slot
+  free for browsing, and one user runs at most two of them at once. Waiting ends after 30 seconds
+  (60 for query tabs).
+- **One connection per request.** `session()` holds it, and every step of the request uses it.
+- **Identical reads share an answer** while the first one is running. A finished write ends that.
+- **When the server is full** the app closes idle connections, lowers its own limit and tries again without
+  losing its place. The limit recovers by one every 15 seconds.
+- One idle connection per login stays open for 5 minutes, so active users keep their place on a full server.
+
+The line lives in memory. Running several copies of the app multiplies the limit.
 
 ## Metadata cache
 
@@ -79,7 +95,16 @@ with limited grants.
 | `groups`, `group_members` | User groups managed by admins |
 | `connections` | Connection details, selected schemas, cache setting, owner |
 | `connection_shares` | One row per user or group a connection is shared with, plus its permissions |
-| `folders`, `placements` | Each user's nested sidebar folders and the order of items in them |
+| `folders`, `placements` | Each user's nested sidebar folders, their descriptions, and the order of items in them |
 | `metadata_cache` | Table lists with row counts, and table structures |
 
-Open tabs and unsaved query text stay in the browser's local storage, separately per user.
+Settings (`stores/settings.ts`: theme, default grouping, rows per page) are kept the same way, in their own
+entry because every page can change them. A schema stores only what was chosen for it; the rest comes from
+the settings. Themes are colour sets in `globals.css`, applied by a small script before the first paint
+(`lib/themes.ts`). To add one, add its colours and its name; `test/themes.test.ts` checks readability.
+
+Open tabs, unsaved query text and table grouping (per connection and schema) stay in the browser's local
+storage, separately per user.
+
+Table grouping (`lib/table-groups.ts`) splits names at underscores. A prefix used by one table makes no
+group, and a group that would hold only one subgroup is merged with it.

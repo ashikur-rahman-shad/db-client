@@ -28,13 +28,15 @@ interface Props {
   sort: Sort | null;
   access: Access;
   loading: boolean;
+  /** How to display a column name. */
+  show: (name: string) => string;
   onSort: (s: Sort | null) => void;
   onFilter: (column: string, f: Filter | null) => void;
   onSelect: (ids: string[], on: boolean) => void;
   onCell: (id: string, column: string, value: Cell) => void;
 }
 
-export function DataGrid({ schema, dataColumns, hidden, filters, onHide, onShowAll, onRowMenu, onDropColumns, rows, pending, selected, failedId, sort, access, loading, onSort, onFilter, onSelect, onCell }: Props) {
+export function DataGrid({ schema, dataColumns, hidden, filters, onHide, onShowAll, onRowMenu, onDropColumns, rows, pending, selected, failedId, sort, access, loading, show, onSort, onFilter, onSelect, onCell }: Props) {
   const [editing, setEditing] = useState<{ id: string; column: string } | null>(null);
   const last = useRef<string | null>(null);
   const latest = useRef({ rows, onSelect, onCell, onRowMenu, selected });
@@ -88,7 +90,7 @@ export function DataGrid({ schema, dataColumns, hidden, filters, onHide, onShowA
                   className={`border-b border-r border-line px-1.5 py-1 text-left align-top ${marks.selected.has(c.name) ? "bg-accent-soft" : ""}`}>
                   <button type="button" title={`${c.name}: ${c.type}. Click to sort, Ctrl/Cmd-click to select`} className="mb-1 flex w-full items-center gap-1.5"
                     onClick={(e) => !marks.click(c.name, e) && onSort(dir === "asc" ? { column: c.name, dir: "desc" } : dir === "desc" ? null : { column: c.name, dir: "asc" })}>
-                    <span className="font-semibold">{c.name}</span>
+                    <span className="font-semibold">{show(c.name)}</span>
                     <span className="max-w-28 truncate font-normal text-faint">{c.type}</span>
                     {dir === "asc" ? <ArrowUp size={11} /> : dir === "desc" ? <ArrowDown size={11} /> : null}
                   </button>

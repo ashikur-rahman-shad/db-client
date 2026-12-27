@@ -6,19 +6,23 @@ import useSWR, { useSWRConfig } from "swr";
 import { ApiError, api, fetcher, message, paths } from "@/lib/api";
 import { editIds, rowId, setCell, toEdits, type Pending, type PendingMap } from "@/lib/edits";
 import { copyText } from "@/lib/clipboard";
+import { friendlyName } from "@/lib/friendly";
 import { opsFor } from "@/lib/filters";
 import { toCsv, toInserts, toJson } from "@/lib/sql-text";
+import { uid } from "@/lib/uid";
 import { useEscape } from "@/lib/use-selection";
 import { askTableAction } from "@/lib/table-actions";
 import { askConfirm, onContext } from "@/stores/overlay";
 import type { Access, Cached, Cell, DbType, Filter, FilterOp, RowsPage, Sort, TableInfo, TableSchema, Values } from "@/lib/types";
-import { useWorkspace } from "@/stores/workspace";
+import { useSettings } from "@/stores/settings";
+import { schemaKey, useWorkspace } from "@/stores/workspace";
 import { Button } from "../atoms/Button";
 import { IconButton } from "../atoms/IconButton";
 import { Notice } from "../atoms/Notice";
 import { Spinner } from "../atoms/Spinner";
 import { isEditable } from "../molecules/DataRow";
 import { Pager } from "../molecules/Pager";
+import { SortPicker } from "../molecules/SortPicker";
 import { DataGrid, type GridRow } from "./DataGrid";
 import { SchemaView } from "./SchemaView";
 
@@ -33,7 +37,15 @@ export function TableView({ tabId, connectionId, schemaName, table, type, view, 
   const setView = (v: "data" | "schema") => setTabView(tabId, v);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(100);
+  const key = schemaKey(connectionId, schemaName), setGrouping = useWorkspace((s) => s.setGrouping);
+  const ownFriendly = useWorkspace((s) => s.grouping[key]?.friendlyColumns), defaultFriendly = useSettings((s) => s.friendlyColumns);
+  const friendly = ownFriendly ?? defaultFriendly;
+  const show = friendly ? friendlyName : (name: string) => name;
+  const defaultSize = useSettings((s) => s.pageSize);
+  /** Chosen for this table, else the default. */
+  const [ownSize, setPageSize] = useState<number | null>(null);
+  const pageSize = ownSize ?? defaultSize;
+  useEffect(() => setPage(0), [defaultSize]);
   const [sort, setSort] = useState<Sort | null>(null);
   const [filterMap, setFilterMap] = useState<Record<string, Filter>>({});
   const [pending, setPending] = useState<PendingMap>(NONE);
@@ -86,6 +98,7 @@ export function TableView({ tabId, connectionId, schemaName, table, type, view, 
     setPending((p) => setCell(p, id, row, columns ?? [], column, value));
   };
   const goTo = (p: number) => { setPage(p); setSelected(new Set()); };
+  const sortBy = (s: Sort | null) => { setSort(s); goTo(0); };
 
   const canDelete = access.write && !!schema && !schema.editBlocked;
   const canInsert = access.write && schema?.kind === "table";
@@ -106,7 +119,7 @@ export function TableView({ tabId, connectionId, schemaName, table, type, view, 
 
   const insertRows = (list: Values[]) => {
     const next = new Map<string, Pending>(pending);
-    for (const values of list) next.set(`new:${crypto.randomUUID()}`, { kind: "insert", values });
+    for (const values of list) next.set(`new:${uid()}`, { kind: "insert", values });
     setPending(next);
   };
   const hide = (names: string[]) => {
@@ -213,8 +226,12 @@ export function TableView({ tabId, connectionId, schemaName, table, type, view, 
             {hidden.size > 0 && <Button variant="ghost" onClick={() => setHidden(new Set())}>Show {hidden.size} hidden</Button>}
             {schema.editBlocked && (access.update || access.write) && <span className="text-xs text-soft">{schema.editBlocked}</span>}
             {!access.update && !access.write && <span className="text-xs text-soft">Read only</span>}
-            <div className="ml-auto"><Pager page={page} pageSize={pageSize} shown={data.data?.rows.length ?? 0} hasMore={data.data?.hasMore ?? false} total={count.error ? null : count.data}
-              onPage={goTo} onPageSize={(n) => { setPageSize(n); goTo(0); }} /></div>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5 whitespace-nowrap text-xs text-soft" title="Show underscores in column names as spaces. The real names do not change."><input type="checkbox" checked={friendly} onChange={(e) => setGrouping(key, { friendlyColumns: e.target.checked })} /> Friendly names</label>
+              <SortPicker show={show} columns={schema.columns.map((c) => c.name).filter((n) => !hidden.has(n) || n === sort?.column)} sort={sort} onSort={sortBy} />
+              <Pager page={page} pageSize={pageSize} shown={data.data?.rows.length ?? 0} hasMore={data.data?.hasMore ?? false} total={count.error ? null : count.data}
+              onPage={goTo} onPageSize={(n) => { setPageSize(n); goTo(0); }} />
+            </div>
           </>
         ) : <span className="text-xs text-soft">Read {new Date(meta.data!.fetchedAt).toLocaleString()}</span>}
       </div>
@@ -222,7 +239,7 @@ export function TableView({ tabId, connectionId, schemaName, table, type, view, 
       {/* Both stay mounted so filters keep their text. */}
       <div className={clsx("min-h-0 flex-1 flex-col", view === "data" ? "flex" : "hidden")}>
         <DataGrid schema={schema} dataColumns={columns ?? NO_COLUMNS} hidden={hidden} filters={filterMap} onHide={hide} onShowAll={() => setHidden(new Set())} onRowMenu={rowMenu} onDropColumns={dropColumns} rows={rows} pending={pending} selected={selected} failedId={problem?.id ?? null} sort={sort} access={access}
-          loading={data.isLoading} onSort={(s) => { setSort(s); goTo(0); }} onFilter={onFilter} onSelect={onSelect} onCell={onCell} />
+          show={show} loading={data.isLoading} onSort={sortBy} onFilter={onFilter} onSelect={onSelect} onCell={onCell} />
       </div>
       {view === "schema" && <div className="min-h-0 flex-1"><SchemaView schema={schema} onDropColumns={dropColumns} /></div>}
     </div>
